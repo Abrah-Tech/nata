@@ -19,7 +19,7 @@ import { addDaysIso, normalizeDecimal, todayIso } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   createClientRef,
-  enqueueStockIn,
+  enqueue,
   offlineQueueAvailable,
 } from "@/lib/outbox";
 import { readToken } from "@/lib/session";
@@ -140,14 +140,14 @@ export function StockInDialog({
     // With no connection the receipt goes straight to the local queue; the
     // stock page flushes it when the device comes back online.
     if (offlineQueueAvailable() && typeof navigator !== "undefined" && !navigator.onLine) {
-      const queued = await enqueueStockIn(body);
+      const queued = await enqueue("stock_in", body);
 
       setSaving(false);
 
       if (queued) {
         onQueued();
       } else {
-        setError(t.stock.offline.saveFailed);
+        setError(t.offline.saveFailed);
       }
 
       return;
@@ -164,12 +164,12 @@ export function StockInDialog({
         if (cause.status === 401) {
           onClose();
         }
-      } else if (offlineQueueAvailable() && (await enqueueStockIn(body))) {
+      } else if (offlineQueueAvailable() && (await enqueue("stock_in", body))) {
         // The request never reached the server: keep it locally instead of
         // losing what the user typed.
         onQueued();
       } else {
-        setError(t.stock.offline.saveFailed);
+        setError(t.offline.saveFailed);
       }
     } finally {
       setSaving(false);

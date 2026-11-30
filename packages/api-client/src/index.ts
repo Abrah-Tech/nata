@@ -768,6 +768,17 @@ export type SyncResponse = {
   results: SyncResult[];
 };
 
+export type SaleSyncResult = {
+  client_ref: string | null;
+  status: "created" | "duplicate" | "rejected";
+  sale_id: string | null;
+  code: string | null;
+};
+
+export type SaleSyncResponse = {
+  results: SaleSyncResult[];
+};
+
 export type CreateMaterialRequest = {
   name: string;
   base_unit_id: string;
@@ -1434,6 +1445,14 @@ export class ApiClient {
     entries: StockInRequest[],
   ): Promise<SyncResponse> {
     return this.request<SyncResponse>("/sync/stock-in", {
+      method: "POST",
+      token,
+      body: { entries },
+    });
+  }
+
+  syncSales(token: string, entries: SaleRequest[]): Promise<SaleSyncResponse> {
+    return this.request<SaleSyncResponse>("/sync/sales", {
       method: "POST",
       token,
       body: { entries },

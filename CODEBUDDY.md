@@ -223,9 +223,13 @@ A material with no outbound movement in the window comes back with `insufficient
 
 ### Offline
 
-The Tauri shell records stock-in while offline; the browser build stays online-only (D2). A receipt is queued in SQLite (`stock_outbox`, created by the shell's plugin migration) with a client-generated `client_ref` UUID, and `POST /sync/stock-in` replays the queue when the device reconnects.
+The Tauri shell records stock-in and sales while offline; the browser build stays online-only (D2). Both go into one SQLite table, `outbox`, with a client-generated `client_ref` UUID and a `kind` of `stock_in` or `sale`. `POST /sync/stock-in` and `POST /sync/sales` replay each kind when the device reconnects, and each screen drains its own kind: a rejection is reported beside the entry it belongs to, never on the screen that cannot list it. Migration v1 created `stock_outbox`; v2 builds `outbox`, copies the rows still queued on a device that already ran v1, and drops the old table. Never edit v1.
 
-`client_ref` is the idempotency key: `material_batches` has a unique `(tenant_id, client_ref)` index, and replaying a receipt returns the batch the first attempt created with `200` instead of `201`. The sync endpoint runs each entry in its own transaction, so one rejected receipt never rolls back the others; the response reports `created`, `duplicate`, or `rejected` with the API error code per entry. Rejected entries stay in the queue marked failed and appear on the stock page to retry or dismiss — they are never dropped silently and never merged last-write-wins. The online route accepts the same `client_ref`, so a retry after a timeout is safe outside the queue too.
+`client_ref` is the idempotency key: `material_batches` has a unique `(tenant_id, client_ref)` index and `sales.client_ref` is unique per tenant, so replaying an entry returns the document the first attempt created with `200` instead of `201`. Each sync endpoint runs an entry in its own transaction, so one rejected entry never rolls back the others; the response reports `created`, `duplicate`, or `rejected` with the API error code per entry. Rejected entries stay in the queue marked failed and appear on the stock and sales pages to retry or dismiss — they are never dropped silently and never merged last-write-wins. Both online routes accept the same `client_ref`, so a retry after a timeout is safe outside the queue too.
+
+A queued sale is written by the same `sales::write_sale` the typed route uses, so the price snapshot, the stock check, and the duplicate rule are identical. The difference is timing, and it is the one thing to remember: the sale allocates its FEFO batches and snapshots their cost when the queue drains, not when the customer paid. A receipt taken offline and synced a day later is priced at the batches on hand at reconnection. The `sold_at` the till sent is stored as given, so the document's own clock is still correct.
+
+A queue entry needs the catalogue already loaded, because an offline sale still picks products by id. The queue therefore covers a connection that drops mid-session, not a cold start with no signal — the session itself needs the API.
 
 ### Tenancy
 
@@ -249,7 +253,7 @@ Use `rust_decimal` and Postgres `NUMERIC` end to end. Never `f64` for money or q
 - Tauri mobile runs an old WebView on cheap Android phones. Test on low-end devices from the first build, not at the end.
 - Server push (FCM/APNs) is out of MVP scope; alerts go through WhatsApp.
 - sqlx compile-time checked queries need `DATABASE_URL` at build time or a committed `.sqlx` cache. CI must use one of them.
-- Offline sync covers stock-in only (D2). Production and corrections need a live connection because they depend on current stock; do not widen the outbox without a new decision.
+- Offline sync covers stock-in and sales (D2). Production and corrections need a live connection because they depend on current stock; do not widen the outbox without a new decision. A queued sale is priced at sync time, not sale time.
 - `warehouse_id` is nullable on `material_batches`, `product_batches`, and `stock_movements` (D6, migration `0021`). P4-01 writes it: a receipt and a production run pick a destination, a correction or count inherits the batch's location, and a sale records the source batch's location while still allocating globally in FEFO order. A null location is real data from before P4-01, so every read path must tolerate it; transfers between locations are still not built, so a location change only happens by correcting the batch.
 - Dates: `expires_at` is a `date`, not a timestamp; avoid timezone drift when comparing.
 
