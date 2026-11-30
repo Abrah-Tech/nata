@@ -231,6 +231,16 @@ A queued sale is written by the same `sales::write_sale` the typed route uses, s
 
 A queue entry needs the catalogue already loaded, because an offline sale still picks products by id. The queue therefore covers a connection that drops mid-session, not a cold start with no signal — the session itself needs the API.
 
+### AI assistant
+
+Phase 5 (D13, D14). The assistant explains the ledger; it never recomputes it. There is no model call and no model key on the server, so Nata pays no token cost and holds no customer secret.
+
+The server exposes `GET /ai/context/{topic}` for `production`, `materials`, `sales`, and `purchasing`. Each bundle is tenant-scoped, gated by the read permission its data already needs (a Cashier may read `sales` and is refused `materials`), bounded in size, and contains only what its prompt uses. The client holds the key — the shell's secure storage, or browser local storage on the web build, which says so on the screen — builds the prompt from the bundle, calls the provider, and renders the answer with its sources.
+
+Three rules that are easy to get wrong. The ledger is the only source of truth: an answer that disagrees with `/reports`, `/production/suggestions`, or `/purchasing` is a bug, not an alternative opinion. Bundle data is untrusted, because product and supplier names are user-entered and could carry instructions. And the assistant is read-only — it drafts a production run or a stock-in for the user to confirm, and never writes on its own. Enabling it records consent in `audit_logs`.
+
+The MCP surface (P5-09) is a local stdio server exposing the same contexts as tools, calling the API with the user's existing JWT. It never proxies a model call, so the key stays inside the user's own MCP client. A remote `/mcp` would need OAuth or a new token type, revocation, and a public endpoint; it stays out until the local server proves the demand.
+
 ### Tenancy
 
 Every business row carries `tenant_id`. Postgres RLS is the enforcement layer; app-level filters are defense in depth. The JWT carries `user_id` plus the active `tenant_id`, and each request transaction sets `app.tenant_id` and `app.user_id` via `SET LOCAL`. RLS is forced on every account table, and tests must `SET LOCAL ROLE` to a non-owner role because the table owner bypasses policies. Child tables without `tenant_id` (`recipe_items`, `production_consumptions`, `unit_conversions`) need either their own column or an `EXISTS` policy against the parent — decide before writing policies. `sale_items` took the column because its product reference also has to be tenant-checked.
