@@ -1,5 +1,7 @@
 //! Process configuration, read once at startup.
 
+use crate::notify::Channel;
+
 pub const DEV_JWT_SECRET: &str = "dev-only-change-me";
 
 pub struct Config {
@@ -21,6 +23,17 @@ pub struct Config {
     /// Public base URL, used for links inside messages.
     pub app_url: String,
     pub otp: OtpConfig,
+    /// Where a failed backup drill reports. Operator-facing rather than a tenant
+    /// contact: it is the one notification the product sends with no tenant
+    /// behind it, and the only reason a machine pages a human.
+    pub ops_alert: Option<OpsAlert>,
+}
+
+/// One operator contact on a channel the product already speaks.
+#[derive(Debug, PartialEq)]
+pub struct OpsAlert {
+    pub channel: Channel,
+    pub to: String,
 }
 
 /// Delivery providers, all optional. Nothing here is required to boot: with no
@@ -107,6 +120,33 @@ impl Config {
             dev_otp_code,
             app_url,
             otp: otp_config(),
+            ops_alert: ops_alert(
+                env_string("OPS_ALERT_TO"),
+                env_string("OPS_ALERT_CHANNEL").as_deref(),
+            ),
+        }
+    }
+}
+
+/// `OPS_ALERT_TO` names the recipient and `OPS_ALERT_CHANNEL` the channel,
+/// defaulting to email. An unknown channel disables the report rather than
+/// guessing, so a typo cannot silently swallow a page.
+fn ops_alert(to: Option<String>, channel: Option<&str>) -> Option<OpsAlert> {
+    let to = to?;
+
+    let parsed = match channel {
+        None => Some(Channel::Email),
+        Some(value) => Channel::parse(value),
+    };
+
+    match parsed {
+        Some(channel) => Some(OpsAlert { channel, to }),
+        None => {
+            tracing::warn!(
+                channel = channel.unwrap_or_default(),
+                "OPS_ALERT_CHANNEL must be email or whatsapp; a failed drill will not be reported"
+            );
+            None
         }
     }
 }
@@ -163,5 +203,38 @@ fn whatsapp_provider() -> Option<WhatsAppProvider> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_is_the_default_channel() {
+        let alert = ops_alert(Some("owner@example.com".to_string()), None).expect("alert");
+
+        assert_eq!(alert.channel, Channel::Email);
+        assert_eq!(alert.to, "owner@example.com");
+    }
+
+    #[test]
+    fn an_explicit_channel_is_honoured() {
+        let alert = ops_alert(Some("+628123456789".to_string()), Some("whatsapp")).expect("alert");
+
+        assert_eq!(alert.channel, Channel::WhatsApp);
+    }
+
+    #[test]
+    fn an_unknown_channel_disables_the_report_rather_than_guessing() {
+        assert_eq!(
+            ops_alert(Some("owner@example.com".to_string()), Some("sms")),
+            None
+        );
+    }
+
+    #[test]
+    fn no_recipient_means_no_report() {
+        assert_eq!(ops_alert(None, None), None);
     }
 }

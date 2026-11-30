@@ -199,10 +199,10 @@ semua dump menumpuk di direktori output.
 
 Manual tidak membuktikan apa-apa kalau tidak pernah dijalankan. Di VPS drill
 dijalankan tiap minggu oleh `nata-backup-drill.service` + `.timer` (unit ada di
-repo `nixos`), menjalankan script yang sama dari release sekarang:
+repo `nixos`), menjalankan wrapper dari release sekarang:
 
 ```bash
-/srv/nata/current/deploy/vps/backup.sh \
+/srv/nata/current/deploy/vps/backup-drill.sh \
   --url "$MIGRATE_DATABASE_URL" --keep --retain 14 --output /var/lib/nata/backups
 ```
 
@@ -215,6 +215,12 @@ repo `nixos`), menjalankan script yang sama dari release sekarang:
   muncul hanya kalau perbandingan tadi lulus.
 - **Lokasi dump** — `/var/lib/nata/backups` (`0750 nata:nata`). Unit punya
   `ReadWritePaths` hanya ke sana; sisanya `ProtectSystem = strict`.
+- **Wrapper, bukan drill langsung.** `backup-drill.sh` memanggil `backup.sh`,
+  mengalirkan outputnya ke `/var/lib/nata/backups/drill.log`, dan kalau exit code
+  bukan nol memanggil `backup_alert`. Drill-nya sendiri tetap murni — tanpa
+  notifikasi, tanpa environment khusus — jadi run manual dan run terjadwal
+  menguji hal yang sama. Log ditimpa tiap run; yang terakhir saja yang layak
+  dibaca.
 
 Cek hasil:
 
@@ -223,18 +229,40 @@ ssh root@VPS '
   systemctl status nata-backup-drill --no-pager
   journalctl -u nata-backup-drill -n 30 --no-pager
   ls -la /var/lib/nata/backups
+  tail -40 /var/lib/nata/backups/drill.log
 '
 ```
 
 Sebuah dump yang **tidak pernah ada** sama baiknya dengan backup yang tidak
-ada. `systemctl list-timers nata-backup-drill` mengatakan kapan run berikutnya,
-dan `OnFailure=` menulis ke `/var/lib/nata/backup-failures.log`.
+ada. `systemctl list-timers nata-backup-drill` mengatakan kapan run berikutnya.
 
-> **Belum ada kanal notifikasi.** Kegagalan drill hanya bisa dilihat kalau
-> ada yang memeriksa. Notifikasi WhatsApp/email belum ada di MVP (lihat
-> `docs/ROADMAP.md`, track Observability), jadi jadwalkan pemeriksaan manual —
-> minimal `ls /var/lib/nata/backups` dan `systemctl is-active nata-backup-drill`
-> tiap minggu.
+### Kegagalan dilaporkan
+
+`backup_alert` mengirim satu pesan ke `OPS_ALERT_TO`, lewat provider yang sama
+dengan OTP dan alert stok (`EMAIL_PROVIDER=brevo` atau
+`WHATSAPP_PROVIDER=fonnte`). Isinya: host, path log, dan 20 baris terakhir log.
+Password di dalam connection string di-redaksi sebelum dikirim, karena pesan
+ini keluar ke mailbox/telepon pihak ketiga.
+
+Tanpa `OPS_ALERT_TO`, page dilewati dan drill tetap melapor ke journal — jadi
+pemeriksaan manual (`ls /var/lib/nata/backups`, `systemctl is-active
+nata-backup-drill`) tetap ada gunanya, tapi bukan satu-satunya.
+
+Yang perlu diubah di repo `nixos` (`nix/modules/nixos/vps-nata.nix`):
+
+- `ExecStart` unit drill memanggil `backup-drill.sh`, bukan `backup.sh`.
+- Unit itu dan `nata-backup-alert` memakai `EnvironmentFile=/etc/nata.env`, yang
+  sudah dibaca `nata-api`, jadi `OPS_ALERT_TO` dan credential provider cukup
+  ditulis sekali.
+- `OPS_ALERT_CHANNEL` defaults ke `email`; nilai lain selain `email`/
+  `whatsapp` mematikan page (dengan warning di log), bukan menebak.
+
+```bash
+/srv/nata/current/bin/backup_alert --log /var/lib/nata/backups/drill.log
+```
+
+Jalankan baris di atas setelah deploy untuk menguji kanalnya tanpa menunggu
+drill gagal.
 
 > Timer butuh `--retain` dari `backup.sh` ini. Merge PR nata dulu, baru unit di
 > repo `nixos` diswitch.
