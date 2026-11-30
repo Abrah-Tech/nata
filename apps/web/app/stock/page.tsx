@@ -8,11 +8,12 @@ import type {
   Unit,
   Warehouse,
 } from "@nata/api-client";
-import { ClipboardList, Ellipsis, Plus, RotateCcw, Search, X } from "lucide-react";
+import { ClipboardList, Ellipsis, Plus, Search } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { FirstStepsHint } from "@/components/first-steps-hint";
+import { OfflineQueue, type QueueLabel } from "@/components/offline-queue";
 import { StatusMessage } from "@/components/status";
 import { LoadingRegion, SkeletonTable } from "@/components/skeletons";
 import { Badge } from "@/components/ui/badge";
@@ -20,14 +21,15 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { daysUntil, formatDate, formatMoney, formatQty } from "@/lib/format";
-import { fill, useI18n, type Dictionary } from "@/lib/i18n";
+import { fill, useI18n } from "@/lib/i18n";
 import {
   dismissEntry,
+  enqueue,
   flushQueue,
   listQueue,
   offlineQueueAvailable,
   retryEntry,
-  type QueuedStockIn,
+  type QueuedEntry,
 } from "@/lib/outbox";
 import { readToken } from "@/lib/session";
 import { useMe } from "@/lib/use-me";
@@ -67,7 +69,7 @@ export default function StockPage() {
   const [materialOpen, setMaterialOpen] = useState(false);
   const [opnameOpen, setOpnameOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [queue, setQueue] = useState<QueuedStockIn[]>([]);
+  const [queue, setQueue] = useState<QueuedEntry<"stock_in">[]>([]);
   const [syncing, setSyncing] = useState(false);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -116,7 +118,7 @@ export default function StockPage() {
   const refreshQueue = useCallback(async () => {
     if (!offlineQueueAvailable()) return;
 
-    setQueue(await listQueue());
+    setQueue(await listQueue("stock_in"));
   }, []);
 
   const syncNow = useCallback(async () => {
@@ -127,15 +129,15 @@ export default function StockPage() {
     setSyncing(true);
 
     try {
-      const summary = await flushQueue(token);
+      const summary = await flushQueue(token, "stock_in");
 
       if (summary.synced > 0) {
-        setNotice(fill(t.stock.offline.synced, { count: summary.synced }));
+        setNotice(fill(t.offline.synced, { count: summary.synced }));
         void fetchData();
       }
 
       if (summary.failed > 0) {
-        setNotice(fill(t.stock.offline.rejected, { count: summary.failed }));
+        setNotice(fill(t.offline.rejected, { count: summary.failed }));
       }
     } catch {
       // Still offline, or the server is unreachable: entries stay queued.
@@ -175,6 +177,22 @@ export default function StockPage() {
   }
 
   const data = load.status === "ready" ? load.data : null;
+
+  // A queued receipt names its material; the id is the fallback once the
+  // material is gone, which is one of the reasons the server can reject it.
+  const queueLabel = (entry: QueuedEntry<"stock_in">): QueueLabel => {
+    const material = data?.materials.find(
+      (item) => item.id === entry.payload.material_id,
+    );
+    const name = material?.name ?? entry.payload.material_id;
+
+    return {
+      title: name,
+      detail: `${formatQty(entry.payload.qty_received, locale)} ${
+        material?.base_unit.code ?? ""
+      } · ${formatMoney(Number(entry.payload.unit_cost), locale)}`,
+    };
+  };
 
   // The dashboard links straight to one material; open its drawer once, then
   // leave the page alone so closing it sticks.
@@ -518,112 +536,15 @@ export default function StockPage() {
               </section>
             )}
 
-            {/* The queue itself comes and goes, so the count is announced from a
-                region that is always in the tree. */}
-            <p role="status" className="sr-only">
-              {queue.length > 0
-                ? fill(t.stock.offline.title, { count: queue.length })
-                : null}
-            </p>
-
-            {queue.length > 0 && (
-              <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-col gap-0.5">
-                    <strong className="text-sm font-bold">
-                      {fill(t.stock.offline.title, { count: queue.length })}
-                    </strong>
-                    <span className="text-xs text-muted-foreground">
-                      {syncing ? t.stock.offline.syncing : t.stock.offline.body}
-                    </span>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    type="button"
-                    onClick={() => void syncNow()}
-                    disabled={syncing || !navigator.onLine}
-                  >
-                    {t.stock.offline.sync}
-                  </Button>
-                </div>
-
-                <ul className="flex list-none flex-col gap-1.5 p-0">
-                  {queue.map((entry) => {
-                    const material = data?.materials.find(
-                      (item) => item.id === entry.payload.material_id,
-                    );
-
-                    return (
-                      <li
-                        className={`flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 ${
-                          entry.status === "failed"
-                            ? "bg-danger-soft"
-                            : "bg-surface-alt"
-                        }`}
-                        key={entry.client_ref}
-                      >
-                        <div className="flex min-w-0 flex-col gap-px">
-                          <strong
-                            className="truncate text-xs font-bold"
-                            title={material?.name ?? entry.payload.material_id}
-                          >
-                            {material?.name ?? entry.payload.material_id}
-                          </strong>
-                          <span className="text-2xs text-ink-3 tabular-nums">
-                            {formatQty(entry.payload.qty_received, locale)}{" "}
-                            {material?.base_unit.code ?? ""} ·{" "}
-                            {formatMoney(
-                              Number(entry.payload.unit_cost),
-                              locale,
-                            )}
-                          </span>
-                        </div>
-
-                        {/* gap-4 keeps the two 44px hit areas apart. */}
-                        {entry.status === "failed" ? (
-                          <div className="flex items-center gap-4">
-                            <Badge variant="danger">
-                              {offlineReason(t, entry.code)}
-                            </Badge>
-                            <Button
-                              variant="ghost"
-                              size="iconSm"
-                              type="button"
-                              onClick={() => void retryQueued(entry.client_ref)}
-                              aria-label={fill(t.stock.offline.retryNamed, {
-                                name:
-                                  material?.name ?? entry.payload.material_id,
-                              })}
-                            >
-                              <RotateCcw size={14} />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="iconSm"
-                              type="button"
-                              onClick={() =>
-                                void dismissQueued(entry.client_ref)
-                              }
-                              aria-label={fill(t.stock.offline.dismissNamed, {
-                                name:
-                                  material?.name ?? entry.payload.material_id,
-                              })}
-                            >
-                              <X size={14} />
-                            </Button>
-                          </div>
-                        ) : (
-                          <Badge variant="warning">
-                            {t.stock.offline.pending}
-                          </Badge>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            )}
+            <OfflineQueue
+              entries={queue}
+              label={queueLabel}
+              syncing={syncing}
+              onSync={() => void syncNow()}
+              onRetry={(clientRef) => void retryQueued(clientRef)}
+              onDismiss={(clientRef) => void dismissQueued(clientRef)}
+              t={t}
+            />
 
             <StatusMessage
               message={notice}
@@ -942,7 +863,7 @@ export default function StockPage() {
               }}
               onQueued={() => {
                 closeStockIn();
-                setNotice(t.stock.offline.queued);
+                setNotice(t.offline.queued);
                 void refreshQueue();
               }}
             />
@@ -1016,19 +937,3 @@ function Metric({
   );
 }
 
-function offlineReason(t: Dictionary, code: string | null): string {
-  switch (code) {
-    case "material_not_found":
-      return t.stock.offline.reasons.materialMissing;
-    case "invalid_quantity":
-      return t.stock.offline.reasons.invalidQuantity;
-    case "invalid_cost":
-      return t.stock.offline.reasons.invalidCost;
-    case "invalid_supplier":
-      return t.stock.offline.reasons.invalidSupplier;
-    case "permission_denied":
-      return t.stock.offline.reasons.forbidden;
-    default:
-      return t.stock.offline.reasons.generic;
-  }
-}

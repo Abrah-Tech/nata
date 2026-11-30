@@ -8,9 +8,10 @@ import {
   type SaleRequest,
 } from "@nata/api-client";
 import { Plus, Receipt, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { FirstStepsHint } from "@/components/first-steps-hint";
+import { OfflineQueue, type QueueLabel } from "@/components/offline-queue";
 import { StatusMessage } from "@/components/status";
 import {
   LoadingRegion,
@@ -25,6 +26,15 @@ import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
 import { formatDateTime, formatMoney, formatQty, normalizeDecimal } from "@/lib/format";
 import { fill, useI18n, type Dictionary } from "@/lib/i18n";
+import {
+  dismissEntry,
+  enqueue,
+  flushQueue,
+  listQueue,
+  offlineQueueAvailable,
+  retryEntry,
+  type QueuedEntry,
+} from "@/lib/outbox";
 import { readToken } from "@/lib/session";
 import { useMe } from "@/lib/use-me";
 import { cn } from "@/lib/utils";
@@ -152,6 +162,8 @@ export default function SalesPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [queue, setQueue] = useState<QueuedEntry<"sale">[]>([]);
+  const [syncing, setSyncing] = useState(false);
 
   const clientRef = useRef(newRef());
 
@@ -165,29 +177,109 @@ export default function SalesPage() {
     null,
   );
 
+  // Returns false when the API could not be reached, so the first paint can
+  // show an error while a later refresh leaves what is on screen alone.
+  const fetchAll = useCallback(async () => {
+    const token = readToken();
+
+    if (!token) return false;
+
+    try {
+      const [fresh, list] = await Promise.all([
+        api.listProducts(token),
+        api.listSales(token, 50),
+      ]);
+
+      setLoad({ status: "ready", products: fresh });
+      setSales(list.items);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   useEffect(() => {
     if (session.status !== "ready") return;
 
-    const token = readToken();
-
-    if (!token) return;
-
     let active = true;
 
-    Promise.all([api.listProducts(token), api.listSales(token, 50)])
-      .then(([products, list]) => {
-        if (!active) return;
-        setLoad({ status: "ready", products });
-        setSales(list.items);
-      })
-      .catch(() => {
-        if (active) setLoad({ status: "error" });
-      });
+    fetchAll().then((ok) => {
+      if (active && !ok) setLoad({ status: "error" });
+    });
 
     return () => {
       active = false;
     };
-  }, [session.status]);
+  }, [session.status, fetchAll]);
+
+  const refreshQueue = useCallback(async () => {
+    if (!offlineQueueAvailable()) return;
+
+    setQueue(await listQueue("sale"));
+  }, []);
+
+  const syncNow = useCallback(async () => {
+    const token = readToken();
+
+    if (!token || !offlineQueueAvailable()) return;
+
+    setSyncing(true);
+
+    try {
+      const summary = await flushQueue(token, "sale");
+
+      if (summary.synced > 0) {
+        setNotice(fill(t.offline.synced, { count: summary.synced }));
+        // The synced receipts moved stock, so the catalogue and the list are
+        // both stale.
+        void fetchAll();
+      }
+
+      if (summary.failed > 0) {
+        setNotice(fill(t.offline.rejected, { count: summary.failed }));
+      }
+    } catch {
+      // Still offline, or the server is unreachable: entries stay queued.
+    } finally {
+      await refreshQueue();
+      setSyncing(false);
+    }
+  }, [fetchAll, refreshQueue, t]);
+
+  useEffect(() => {
+    if (session.status !== "ready" || !offlineQueueAvailable()) return;
+
+    void refreshQueue();
+
+    if (navigator.onLine) {
+      void syncNow();
+    }
+
+    const handleOnline = () => void syncNow();
+
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [session.status, refreshQueue, syncNow]);
+
+  async function retryQueued(clientRef: string) {
+    await retryEntry(clientRef);
+    await refreshQueue();
+
+    if (navigator.onLine) {
+      await syncNow();
+    }
+  }
+
+  async function dismissQueued(clientRef: string) {
+    await dismissEntry(clientRef);
+    await refreshQueue();
+  }
+
+  // A sale the server never saw stays on the device. Returns false when there
+  // is no local queue, so the caller can say the sale was not saved at all.
+  async function saveOffline(body: SaleRequest) {
+    return offlineQueueAvailable() && (await enqueue("sale", body));
+  }
 
   useEffect(() => {
     if (!notice) return;
@@ -199,6 +291,29 @@ export default function SalesPage() {
   const products = load.status === "ready" ? load.products : [];
   const permissions = session.status === "ready" ? session.me.permissions : [];
   const canWrite = permissions.includes("sales_write");
+
+  // A queued sale is named by what it sold; the catalogue supplies the names
+  // and the price of a line that left the price blank.
+  const queueLabel = (entry: QueuedEntry<"sale">): QueueLabel => {
+    const names = entry.payload.items
+      .map((item) => products.find((p) => p.id === item.product_id)?.name)
+      .filter((name): name is string => Boolean(name));
+
+    const total = entry.payload.items.reduce((sum, item) => {
+      const product = products.find((p) => p.id === item.product_id);
+      const price = Number(
+        normalizeDecimal(item.price || product?.sell_price || "") ?? 0,
+      );
+      const qty = Number(normalizeDecimal(item.qty) ?? 0);
+
+      return sum + qty * price;
+    }, 0);
+
+    return {
+      title: names.join(", ") || entry.client_ref,
+      detail: formatMoney(total, locale),
+    };
+  };
 
   const total = lines.reduce((sum, line) => {
     const qty = Number(normalizeDecimal(line.qty) ?? 0);
@@ -294,12 +409,30 @@ export default function SalesPage() {
       const fresh = await api.listProducts(token);
       setLoad({ status: "ready", products: fresh });
     } catch (cause) {
-      if (cause instanceof ApiError && cause.code === "insufficient_stock") {
-        setError(
-          shortageMessage(t, locale, cause.details) ?? t.sales.errors.shortageUnknown,
-        );
-      } else if (cause instanceof ApiError && cause.code === "permission_denied") {
-        setError(t.sales.errors.forbidden);
+      // A response from the server is never queued: it reached the API, so the
+      // reply — accepted, rejected, or an error — is the answer. Only a request
+      // that never came back goes to the local queue.
+      if (cause instanceof ApiError) {
+        if (cause.code === "insufficient_stock") {
+          setError(
+            shortageMessage(t, locale, cause.details) ??
+              t.sales.errors.shortageUnknown,
+          );
+        } else if (cause.code === "permission_denied") {
+          setError(t.sales.errors.forbidden);
+        } else {
+          setError(t.sales.errors.generic);
+        }
+      } else if (await saveOffline(body)) {
+        // Keep the sale locally and let the queue upload it when the
+        // connection comes back.
+        setLines([emptyLine()]);
+        setNote("");
+        setChannel(CHANNELS[0]);
+        setSoldAt(localNow());
+        clientRef.current = newRef();
+        setNotice(t.offline.queued);
+        await refreshQueue();
       } else {
         setError(t.sales.errors.generic);
       }
@@ -417,6 +550,16 @@ export default function SalesPage() {
             <StatusMessage
               message={notice}
               className="rounded-lg bg-brand-soft px-3 py-2.5 text-xs font-medium text-brand"
+            />
+
+            <OfflineQueue
+              entries={queue}
+              label={queueLabel}
+              syncing={syncing}
+              onSync={() => void syncNow()}
+              onRetry={(clientRef) => void retryQueued(clientRef)}
+              onDismiss={(clientRef) => void dismissQueued(clientRef)}
+              t={t}
             />
 
             {load.status === "loading" && (
