@@ -74,19 +74,20 @@ jobs:
           ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
       # Every commit lands in its own release directory:
-      #   bin/nata-api, bin/alert_job, out/, migrations/,
-      #   deploy/vps/grant.sql, deploy/vps/backup.sh
-      # Both binaries ship: the systemd timer runs alert_job from the same
-      # release directory the API is served from. backup.sh ships so the
-      # restore drill can be run from the release the host already has.
+      #   bin/nata-api, bin/alert_job, bin/backup_alert, out/, migrations/,
+      #   deploy/vps/grant.sql, deploy/vps/backup.sh, deploy/vps/backup-drill.sh
+      # Every binary ships: the systemd timer runs alert_job from the same
+      # release directory the API is served from, and the backup drill pages
+      # through backup_alert from it. backup.sh ships so the drill can be run
+      # from the release the host already has.
       - name: Stage release
         run: |
           rm -rf release
           mkdir -p release/bin release/deploy/vps
-          cp target/release/nata-api target/release/alert_job release/bin/
+          cp target/release/nata-api target/release/alert_job target/release/backup_alert release/bin/
           cp -r apps/web/out release/out
           cp -r migrations release/migrations
-          cp deploy/vps/grant.sql deploy/vps/backup.sh release/deploy/vps/
+          cp deploy/vps/grant.sql deploy/vps/backup.sh deploy/vps/backup-drill.sh release/deploy/vps/
 
       - name: Upload release
         run: |

@@ -231,6 +231,12 @@ A queued sale is written by the same `sales::write_sale` the typed route uses, s
 
 A queue entry needs the catalogue already loaded, because an offline sale still picks products by id. The queue therefore covers a connection that drops mid-session, not a cold start with no signal — the session itself needs the API.
 
+### Backup drill
+
+`deploy/vps/backup.sh` dumps the database, restores it into a scratch copy, and compares the schema, the RLS policies, the row counts, and every column's value. It is the drill and it stays pure: no notification responsibility, so the manual run and the scheduled one test the same thing. `deploy/vps/backup-drill.sh` is the scheduled entry point — it runs the drill, copies the output to `/var/lib/nata/backups/drill.log`, and on a non-zero exit calls `backup_alert`.
+
+`backup_alert` (`apps/api/src/bin/backup_alert.rs`) needs no database and no tenant. It composes a message from the hostname, the log path, and the last 20 lines of the log, then sends it through the same `notify::Router` the OTP and stock alerts use, to `OPS_ALERT_TO` on `OPS_ALERT_CHANNEL` (default email). An unknown channel disables the page rather than guessing. The excerpt is redacted first: a tool's error message can carry a connection string, and the page leaves for a third-party mailbox or phone. It exits 0 even when the send fails, because the drill's own failure is already in the journal and a second non-zero exit would only obscure which one to read. A failed drill is the one notification the product sends with no tenant behind it.
+
 ### AI assistant
 
 Phase 5 (D13, D14). The assistant explains the ledger; it never recomputes it. There is no model call and no model key on the server, so Nata pays no token cost and holds no customer secret.
