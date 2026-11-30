@@ -21,6 +21,7 @@ This document turns `Rencana Produk PPIC + POS Ringan untuk UMKM F&B.md` into an
 | 2 | Recipes, production, HPP | Users trust the HPP and use it to set prices | code done; gate pending |
 | 3 | Purchasing, sales, subscription | First paying customer | code done; gate pending |
 | 4 | Expansion | Stable monthly retention | P4-01 and P4-04 built (2026-11-26); P4-02, P4-03, P4-05 open |
+| 5 | AI assistant (customer's own model) | 3 tenants ask weekly for a month, and one can name what it changed | not started (2026-11-30) |
 
 ## Platform targets
 
@@ -381,6 +382,59 @@ Goal: an HPP that users trust and use to set selling prices. This is the densest
 
 ---
 
+## Phase 5 — AI assistant (customer's own model)
+
+Goal: an assistant that explains the numbers the product already computes and helps
+the owner decide, without Nata paying for a model or holding a customer's key.
+
+This phase is deliberately narrow. Nata has no AI code today: `/production/suggestions`
+is an average, `/purchasing` is a formula, and the alert digest is a template. The
+assistant is a new **composition** over the same ledger, not a second calculation.
+Every answer has to trace to the numbers the screens already show, so the assistant
+can never quietly disagree with the report.
+
+**Who pays, and where the key lives (D13).** The customer brings a subscription to
+any OpenAI-compatible provider. The key is held on the device — the shell's secure
+storage, or the browser's local storage on the web build — and is never sent to the
+API. The server's only role is to expose a tenant-scoped context bundle per topic, so
+the prompt is assembled in one auditable place and neither a key nor a model call
+touches Nata's infrastructure. The web build carries the same feature with weaker
+storage and says so on the screen.
+
+**Read-only.** Nothing the assistant writes reaches the ledger. The first version
+answers questions and drafts a production run or a purchase list on the screen the
+user already has, for them to confirm. A write path is a later decision, not a later
+task in this phase.
+
+**Guardrails.** A context bundle is bounded and per topic; the prompt marks its data
+as untrusted, because a product or supplier name is user-entered and could carry
+instructions; an answer names its sources; a topic whose data is missing says so
+rather than guessing; and enabling the assistant records who consented and when in
+`audit_logs`, so the consent is not just a checkbox in a file.
+
+| ID | Task | Done when |
+| --- | --- | --- |
+| P5-01 | AI settings: provider, key custody in the shell's secure storage, consent, and an audit record of who enabled it; a missing key disables the feature with a clear message | A tenant can save and remove a key; no key byte reaches the API or its logs; enabling it writes an `audit_logs` row; the web build states that its storage is weaker |
+| P5-02 | Context bundles: `GET /ai/context/{topic}` for production, materials, sales, and purchasing, each gated by the read permission its data already needs | A Cashier can read sales context and is refused materials; each bundle is bounded in size, tenant isolation is proven against real Postgres, and a topic returns only what its prompt uses |
+| P5-03 | Prompt runner and answer surface: one template per topic, the bundle, the question, and a rendered answer that names its sources | One flow without reloads; a model or network failure says why and leaves the underlying screen usable; no answer appears without the bundle it came from |
+| P5-04 | Case: saran produksi — explain the existing suggestion, adjust for weekday and season, and draft the run on the production form | The explanation matches `/production/suggestions` number for number; the draft lands on the form for the user to confirm and never writes on its own |
+| P5-05 | Case: bahan baku — what is critical, overstocked, or near expiry, where the waste went, and why a cost moved | Every claim cites a batch or a movement; a material with no history says so rather than guessing |
+| P5-06 | Case: penjualan — best sellers, margin per product, slow movers, and what to promote | The numbers match `/reports`, not a second calculation built inside the prompt |
+| P5-07 | Case: restock — explain the purchasing recommendation, choose a supplier from price history, and time the purchase against expiry | The suggestion matches `/purchasing`; a supplier with no history is flagged; the recommendation opens as a stock-in draft |
+| P5-08 | A free-form question over the tenant's ledger, answered from the same bundles | A question that needs data outside the bundles is refused with what is missing; the answer cites its sources |
+| P5-09 | A local stdio MCP server, read-only, exposing the same topics as tools (see D14) | A user can point their own MCP client at the shell, get the same context, and keep the key on the device; no model call is proxied |
+
+**Phase 5 gate:** three tenants ask the assistant at least once a week for a month,
+and at least one of them can name what it changed — a run they made, a purchase they
+moved, or a cost they caught. A feature used once is a demo; the gate is a habit.
+
+**Status (2026-11-30):** not started. Recorded from the direction given on 2026-11-30:
+the assistant covers production, materials, sales, and restock, on the customer's own
+model subscription (D13). P5-01 and P5-02 are the first tasks, and P5-09 waits until
+the in-app cases prove the demand.
+
+---
+
 ## Cross-cutting tracks
 
 | Track | Content | When |
@@ -390,6 +444,7 @@ Goal: an HPP that users trust and use to set selling prices. This is the densest
 | Testing | Core golden tests, RLS integration tests against real Postgres, e2e stock → production → HPP | Core tests from P1-04; e2e in phase 2 |
 | Performance | Test on low-end phones and 3G at the end of every phase | Phases 0, 1, and 2 |
 | Data | F&B seed templates, safe migrations, import/export | Phases 1 and 3 |
+| AI | Customer-held model key, tenant-scoped context bundles, read-only answers, consent audited | Phase 5 |
 
 **Status (2026-11-18):** the audit log is built (`audit_logs`, migration `0020_audit_log.sql`). It records the actions that have no other history: membership, role, invitation, and settings changes, plus payment creation, deletion, and operator verification. Domain documents keep their own author (`sales`, `production_orders`, `recipes`) and a stock correction is already a signed `stock_movements` row, so those are not duplicated. Reading it needs `AuditRead`, which only the owner holds, because the feed also reports on billing. JWT rotation is built: `JWT_SECRET_PREV` keeps the outgoing secret usable for one token TTL while new tokens are signed by `JWT_SECRET`, so a rotation does not log everyone out, and `HASH_PEPPER` separates the OTP and invitation pepper from the signing keys so a rotation cannot invalidate a pending code. The procedure is in `deploy/vps/README.md`. Nothing remains in this track.
 
@@ -468,6 +523,8 @@ Do not decide these alone. Ask the user, then record the outcome here.
 | D10 | RBAC: put the role in the JWT or resolve it per request? | Resolve per request from `memberships`; JWT stays `user_id` + `tenant_id` so revocation is immediate |
 | D11 | Mobile monetization: web checkout or in-app purchase? | Web checkout; keep billing read-only inside the app until store rules are settled |
 | D12 | UI copy language: the pen.dev frames use Indonesian, the project convention says English | **Decided:** UI copy is localized through i18n with `id` and `en`; code, API messages, and docs stay English |
+| D13 | AI assistant: who pays for the model, and where does the key live? | **Decided (2026-11-30):** the customer brings a subscription to any OpenAI-compatible provider, and the key stays on the device — the shell's secure storage, or browser local storage on the web build. It is never sent to the API. The server only exposes a tenant-scoped context bundle per topic, so no key and no model call touches Nata's infrastructure and Nata pays no token cost. Enabling the assistant records consent in `audit_logs`. Read-only in phase 5; a write path is a separate decision later |
+| D14 | MCP: a remote server or a local stdio server? | **Decided (2026-11-30):** local stdio first, shipped beside the shell and calling the API with the user's existing JWT. A remote `/mcp` needs OAuth or a new personal-access-token type, revocation, a public endpoint, and a security review, so it waits until the local server proves the demand. The server exposes context as tools and never proxies a model call, so the customer's key stays inside their own MCP client |
 
 ---
 
