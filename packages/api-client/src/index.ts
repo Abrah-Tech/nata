@@ -445,6 +445,8 @@ export type Payment = {
   id: string;
   amount: string;
   method: string;
+  /** `manual`, or the gateway that owns the invoice. */
+  gateway: string;
   reference: string | null;
   plan: string;
   period_start: string;
@@ -468,6 +470,20 @@ export type Billing = {
   /** Every plan the tenant can buy, so the screen never hardcodes a price. */
   plans: { id: string; price: number }[];
   payments: Payment[];
+};
+
+/** Opens a gateway invoice instead of recording a transfer by hand. */
+export type CheckoutRequest = {
+  plan: string;
+  /** One to twelve. Defaults to one. */
+  months?: number;
+};
+
+export type Checkout = {
+  payment_id: string;
+  gateway: string;
+  /** The hosted page, which belongs to the gateway. */
+  redirect_url: string;
 };
 
 /** The operator still has to check the transfer before it activates anything. */
@@ -1151,6 +1167,19 @@ export class ApiClient {
 
   createPayment(token: string, body: NewPayment): Promise<Payment> {
     return this.request<Payment>("/billing/payments", {
+      method: "POST",
+      token,
+      body,
+    });
+  }
+
+  /**
+   * Opens a gateway invoice. The caller is expected to send the payer to
+   * `redirect_url`; the subscription is extended by the gateway's notification,
+   * not by this response.
+   */
+  checkout(token: string, body: CheckoutRequest): Promise<Checkout> {
+    return this.request<Checkout>("/billing/checkout", {
       method: "POST",
       token,
       body,

@@ -23,9 +23,11 @@ use uuid::Uuid;
 
 use nata_domain::billing::{access, ends_at, Access};
 use nata_domain::plan::Plan;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::auth::guard::{CanManageBilling, Require};
+use crate::gateway::midtrans::{is_closed, is_settled, signature_matches, Notification};
+use crate::gateway::InvoiceRequest;
 use crate::{error::ApiError, AppState};
 
 /// Matches `payments.amount`.
@@ -69,6 +71,8 @@ pub struct PaymentView {
     pub id: Uuid,
     pub amount: Decimal,
     pub method: String,
+    /// `manual`, or the gateway that owns the invoice.
+    pub gateway: String,
     pub reference: Option<String>,
     pub plan: String,
     pub period_start: NaiveDate,
@@ -106,7 +110,7 @@ pub async fn get_billing(
             .await?;
 
     let payments: Vec<PaymentView> = sqlx::query_as(
-        "select id, amount, method, reference, plan, period_start, period_end,
+        "select id, amount, method, gateway, reference, plan, period_start, period_end,
                 status, note, verified_at, created_at
          from payments
          where tenant_id = $1
@@ -206,7 +210,7 @@ pub async fn create_payment(
         "insert into payments
             (tenant_id, amount, method, reference, plan, period_start, period_end, note, created_by)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         returning id, amount, method, reference, plan, period_start, period_end,
+         returning id, amount, method, gateway, reference, plan, period_start, period_end,
                    status, note, verified_at, created_at",
     )
     .bind(auth.tenant_id)
@@ -402,9 +406,339 @@ pub async fn verify_payment(
     })
 }
 
+/// What the owner picks to open a gateway invoice instead of recording a
+/// transfer.
+#[derive(Debug, Deserialize)]
+pub struct CheckoutRequest {
+    pub plan: String,
+    pub months: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckoutView {
+    pub payment_id: Uuid,
+    /// Which provider owns the invoice, so the client can explain itself.
+    pub gateway: String,
+    /// Where the payer goes. The hosted page is the gateway's, not ours.
+    pub redirect_url: String,
+}
+
+/// Validates a plan and a length, and prices them.
+fn priced(plan_id: &str, months: Option<i32>) -> Result<(Plan, i32, Decimal), ApiError> {
+    let plan = Plan::parse(plan_id)
+        .filter(|plan| plan.monthly_price().is_some())
+        .ok_or(ApiError::BadRequest("invalid_plan"))?;
+
+    let months = months.unwrap_or(1);
+    if !(MIN_MONTHS..=MAX_MONTHS).contains(&months) {
+        return Err(ApiError::BadRequest("invalid_months"));
+    }
+
+    let price = plan
+        .monthly_price()
+        .ok_or(ApiError::BadRequest("invalid_plan"))?;
+
+    let mut amount = Decimal::from(price) * Decimal::from(months);
+    amount.rescale(MONEY_SCALE);
+
+    Ok((plan, months, amount))
+}
+
+/// The period a payment buys: today, or the day after the current paid period
+/// when the tenant pays early, so a renewal never overlaps and never gaps.
+fn period(
+    paid_until: Option<DateTime<Utc>>,
+    months: i32,
+) -> Result<(NaiveDate, NaiveDate), ApiError> {
+    let today = Utc::now().date_naive();
+    let start = paid_until
+        .map(|until| until.date_naive())
+        .filter(|until| *until > today)
+        .unwrap_or(today);
+
+    let end = start
+        .checked_add_months(Months::new(months as u32))
+        .ok_or(ApiError::BadRequest("invalid_months"))?;
+
+    Ok((start, end))
+}
+
+/// Opens a gateway invoice for a plan and sends the payer to it.
+///
+/// The payment row is written before the gateway is called, and keeps the
+/// payment uuid as its invoice id. That ordering is deliberate: if the gateway
+/// call fails after the invoice was created, the notification can still find
+/// the row and settle it. A retry uses the same uuid, so it returns the invoice
+/// that already exists rather than opening a second one.
+pub async fn create_checkout(
+    State(state): State<AppState>,
+    guard: Require<CanManageBilling>,
+    Json(body): Json<CheckoutRequest>,
+) -> Result<(StatusCode, Json<CheckoutView>), ApiError> {
+    let auth = guard.auth;
+    let (plan, months, amount) = priced(&body.plan, body.months)?;
+
+    let db = state.db()?;
+    let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+
+    let (tenant, paid_until): (String, Option<DateTime<Utc>>) =
+        sqlx::query_as("select name, paid_until from tenants where id = $1")
+            .bind(auth.tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let (start, end) = period(paid_until, months)?;
+
+    let payment_id = Uuid::new_v4();
+
+    sqlx::query(
+        "insert into payments
+            (id, tenant_id, amount, method, gateway, gateway_reference, plan,
+             period_start, period_end, created_by)
+         values ($1, $2, $3, 'gateway', 'midtrans', $4, $5, $6, $7, $8)",
+    )
+    .bind(payment_id)
+    .bind(auth.tenant_id)
+    .bind(amount)
+    .bind(payment_id)
+    .bind(plan.as_str())
+    .bind(start)
+    .bind(end)
+    .bind(auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    nata_db::audit::record(
+        &mut tx,
+        auth.tenant_id,
+        Some(auth.user_id),
+        "billing.checkout_created",
+        "payment",
+        Some(payment_id),
+        Some(json!({
+            "amount": amount.to_string(),
+            "plan": plan.as_str(),
+            "months": months,
+            "gateway": "midtrans",
+        })),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    let gateway = state.gateways.primary().ok_or_else(|| {
+        tracing::warn!("checkout refused: no payment gateway is configured");
+        ApiError::Dependency("gateway_not_configured")
+    })?;
+
+    let invoice = gateway
+        .invoice(InvoiceRequest {
+            payment_id,
+            amount,
+            plan: plan.as_str(),
+            months,
+            tenant: &tenant,
+            email: auth.email.as_deref(),
+            return_url: format!("{}/settings", state.app_url),
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                %error,
+                retryable = error.retryable,
+                "the gateway refused the invoice"
+            );
+            ApiError::Dependency("gateway_unavailable")
+        })?;
+
+    // The gateway's own transaction id goes where a manual row keeps a bank
+    // reference: it is what a support conversation needs, and it is not the
+    // invoice id, which stays our uuid.
+    let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+
+    sqlx::query("update payments set reference = $2 where id = $1")
+        .bind(payment_id)
+        .bind(&invoice.transaction_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CheckoutView {
+            payment_id,
+            gateway: gateway.id().to_string(),
+            redirect_url: invoice.redirect_url,
+        }),
+    ))
+}
+
+/// A gateway's decision about an invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// Money is available: the subscription is extended.
+    Settled,
+    /// The invoice will never be paid.
+    Rejected,
+    /// Still open. Nothing to write, and the notification is acknowledged so
+    /// the gateway stops retrying it.
+    Pending,
+}
+
+/// Midtrans posts the outcome of an invoice here.
+///
+/// This route has no session: the gateway is not one of our users. The
+/// `signature_key` check is the whole of its authentication, so a notification
+/// that does not verify is refused rather than ignored.
+pub async fn midtrans_webhook(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let notification =
+        Notification::parse(&body).ok_or(ApiError::BadRequest("invalid_notification"))?;
+
+    let server_key = state
+        .gateways
+        .midtrans_server_key()
+        .ok_or_else(|| ApiError::Dependency("gateway_not_configured"))?;
+
+    if !signature_matches(
+        server_key,
+        &notification.order_id,
+        &notification.status_code,
+        &notification.gross_amount,
+        &notification.signature_key,
+    ) {
+        tracing::warn!(
+            order_id = %notification.order_id,
+            "a notification with a bad signature was refused"
+        );
+        return Err(ApiError::Unauthorized("invalid_signature"));
+    }
+
+    let decision = if is_settled(
+        &notification.transaction_status,
+        notification.fraud_status.as_deref(),
+    ) {
+        Decision::Settled
+    } else if is_closed(&notification.transaction_status) {
+        Decision::Rejected
+    } else {
+        Decision::Pending
+    };
+
+    apply_notification(state.db()?, &notification.order_id, decision).await?;
+
+    Ok(StatusCode::OK)
+}
+
+/// Applies a gateway's decision to the invoice it names.
+///
+/// Idempotent twice over: `billing_gateway_payment` only returns a pending row,
+/// and the update is guarded on `status = 'pending'`, so a replayed
+/// notification cannot double-credit. `activate` also only ever moves
+/// `paid_until` forward, so two settled invoices for the same period buy one
+/// period.
+async fn apply_notification(
+    pool: &PgPool,
+    order_id: &str,
+    decision: Decision,
+) -> Result<(), ApiError> {
+    if decision == Decision::Pending {
+        return Ok(());
+    }
+
+    // Unscoped, so it goes through the security-definer lookup: the tenant is
+    // not known yet, and the row policies filter on `app_tenant_id()`.
+    let row: Option<(Uuid, Uuid, String, NaiveDate)> = sqlx::query_as(
+        "select payment_id, tenant_id, plan, period_end
+         from billing_gateway_payment('midtrans', $1)",
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some((payment_id, tenant_id, plan, period_end)) = row else {
+        // Unknown invoice, or already decided. Both are answered the same way.
+        return Ok(());
+    };
+
+    let plan = Plan::parse(&plan)
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("unknown plan {plan}")))?;
+
+    let mut tx = nata_db::begin_scoped(pool, Some(tenant_id), None).await?;
+
+    // Lock the row inside the scope, so two notifications arriving together
+    // cannot both extend the subscription.
+    let status: Option<String> =
+        sqlx::query_scalar("select status from payments where id = $1 for update")
+            .bind(payment_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    if status.as_deref() != Some("pending") {
+        return Ok(());
+    }
+
+    if decision == Decision::Settled {
+        activate(&mut tx, tenant_id, plan, period_end).await?;
+    }
+
+    let (next, verified_at, verified_by) = match decision {
+        Decision::Settled => ("verified", Some(Utc::now()), Some("midtrans")),
+        Decision::Rejected => ("rejected", None, None),
+        Decision::Pending => unreachable!("returned above"),
+    };
+
+    let updated = sqlx::query(
+        "update payments
+         set status = $2, verified_at = $3, verified_by = $4
+         where id = $1 and status = 'pending'",
+    )
+    .bind(payment_id)
+    .bind(next)
+    .bind(verified_at)
+    .bind(verified_by)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(());
+    }
+
+    nata_db::audit::record(
+        &mut tx,
+        tenant_id,
+        None,
+        match decision {
+            Decision::Settled => "billing.payment_settled",
+            Decision::Rejected => "billing.payment_rejected",
+            Decision::Pending => unreachable!("returned above"),
+        },
+        "payment",
+        Some(payment_id),
+        Some(json!({ "gateway": "midtrans", "order_id": order_id })),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(())
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/billing", get(get_billing))
         .route("/billing/payments", axum::routing::post(create_payment))
         .route("/billing/payments/{id}", delete(delete_payment))
+        .route("/billing/checkout", axum::routing::post(create_checkout))
+        // No session guard: the gateway calls it, and the signature is the
+        // authentication. It sits under `/billing/` so the read-only lock keeps
+        // letting a tenant pay its way back.
+        .route(
+            "/billing/webhooks/midtrans",
+            axum::routing::post(midtrans_webhook),
+        )
 }

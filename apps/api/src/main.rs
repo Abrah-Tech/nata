@@ -75,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         jwt_ttl_seconds: config.jwt_ttl_seconds,
         dev_otp_code: config.dev_otp_code,
         app_url: config.app_url,
+        gateways: nata_api::gateway::Gateways::from_config(&config.gateway),
     };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));

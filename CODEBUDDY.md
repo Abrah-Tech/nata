@@ -197,6 +197,16 @@ Read-only is enforced once, in `AuthContext`: any non-GET request is refused wit
 
 The bin needs the same role as `alert_job`: the pending list spans every tenant, so row level security must not hide it. The write itself still runs in a tenant-scoped transaction.
 
+### Payment gateway
+
+`apps/api/src/gateway.rs` is the seam and `gateway/midtrans.rs` is the provider, mirroring `notify`: one trait, one implementation, selected by configuration, so a second provider is another module and an env key. `Gateways::disabled()` is what a deployment without a key gets, and billing stays manual.
+
+`POST /billing/checkout` writes the pending payment **before** calling Midtrans, and uses the payment's own uuid as the Snap `order_id`. That ordering is the point: if the call fails after the invoice exists, the notification can still find the row and settle it, and a retry with the same uuid returns the invoice that already exists rather than opening a second. The response is the hosted `redirect_url`; no card data reaches this server. `MIDTRANS_SERVER_KEY` enables the provider and `MIDTRANS_SANDBOX` defaults to **true**, because a forgotten flag should fail against the sandbox rather than charge a real card.
+
+`POST /billing/webhooks/midtrans` has no session and no tenant, so `signature_key` is its whole authentication: `sha512(order_id + status_code + gross_amount + server_key)`, over the exact `gross_amount` string from the body — reformatting it changes the signature. An unscoped read of `payments` sees nothing under RLS, so the handler resolves the invoice through the `security definer` function `billing_gateway_payment()` (the same pattern as `auth_find_user_id`), then settles inside a tenant-scoped transaction. `activate()` is still the only writer, and the update is guarded on `status = 'pending'`; `paid_until = greatest(...)` means a replay, or two invoices for the same period, buys one period.
+
+QRIS caps a transaction at Rp10.000.000, so the client refuses a longer period on a higher plan rather than letting the payer find out. The notification URL is set in the Midtrans dashboard, not in the environment.
+
 ### Reports
 
 `GET /reports` returns profit and loss, stock value, waste, and margin per product over a period. `?from=&to=` (`YYYY-MM-DD`, both or neither) chooses it; without them the tenant's usage window is used, ending today. A half-given, inverted, or over-366-day range is `400 invalid_range` / `400 range_too_long`, and the response echoes the `range` it actually covered. Stock value is a point-in-time figure, so it is the same whatever period is asked for; only the flows move with the range.

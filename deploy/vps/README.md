@@ -334,3 +334,41 @@ mengabaikan salah satunya.
   bukan owner, jadi policy tetap berlaku; fungsi `SECURITY DEFINER` untuk
   lookup pra-tenant dijalankan sebagai owner.
 - **Tauri shell tidak di-deploy**: `apps/shell` hanya untuk desktop.
+
+---
+
+## 6. Payment gateway (Midtrans)
+
+Owner memilih paket di `/settings` → **Bayar sekarang**, API membuka invoice
+Snap, dan owner diarahkan ke halaman Midtrans. Paket aktif lewat notifikasi
+Midtrans, tanpa operator verifikasi transfer. Jalur manual (catat transfer +
+`billing -- verify`) tetap ada dan dipakai bila `MIDTRANS_SERVER_KEY` tidak
+diset.
+
+**Siapkan di dashboard Midtrans** (sandbox dulu, production kemudian):
+
+1. `MIDTRANS_SERVER_KEY` dari menu Settings → API Access, masukkan ke
+   `/etc/nata.env`.
+2. Biarkan `MIDTRANS_SANDBOX=true` selama masih sandbox. Sandbox adalah default
+   kalau variabel itu tidak diset.
+3. **Notification URL** (Settings → Snap Preferences, atau Core API → Notification
+   URL):
+   `https://nata.arifinoid.web.id/api/billing/webhooks/midtrans`
+   URL ini yang menerima `signature_key`; route-nya dibaca dari dashboard, bukan
+   dari environment.
+4. Aktifkan kanal yang mau ditawarkan (QRIS, VA BCA/BNI/BRI/Mandiri, e-wallet).
+   Daftar kanal yang dikirim API ada di `ENABLED_PAYMENTS`
+   (`apps/api/src/gateway/midtrans.rs`); set yang lebih sempit di dashboard akan
+   menang.
+
+**Batasan**: QRIS maksimal Rp10.000.000 per transaksi, dan API menolak amount di
+atas itu saat checkout (`Dependency`, bukan membiarkan payer gagal di halaman
+Midtrans).
+
+**Cek setelah deploy**: tombol **Bayar sekarang** harus membuka halaman
+Midtrans. Kalau `MIDTRANS_SERVER_KEY` belum diset, API menjawab
+`503 gateway_not_configured` dan tombol menampilkan pesan gagal.
+
+**Failover**: Xendit belum terpasang. Bila Midtrans sedang down, pakai jalur
+manual — invoice yang sudah terbentuk tetap bisa diselesaikan lewat notifikasi
+saat Midtrans pulih.
