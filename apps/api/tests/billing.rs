@@ -1,8 +1,8 @@
 mod common;
 
 use axum::{http::StatusCode, Router};
-use chrono::{Duration, Utc};
-use common::{call, signup, test_app, CaptureOtp};
+use chrono::{DateTime, Duration, Utc};
+use common::{call, signup, tenant_of, test_app, test_app_with_midtrans, CaptureOtp};
 use nata_domain::plan::Plan;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -281,4 +281,221 @@ async fn a_pending_payment_can_be_withdrawn(pool: PgPool) {
 
     let (_, body) = billing(&app, token).await;
     assert_eq!(body["payments"].as_array().expect("payments").len(), 0);
+}
+
+// --- gateway notifications -------------------------------------------------
+
+const SERVER_KEY: &str = "SB-Mid-server-test";
+
+/// A pending invoice owned by Midtrans, inserted directly: opening one would
+/// call the gateway, and these tests are about what happens when it answers.
+async fn gateway_payment(pool: &PgPool, tenant_id: Uuid, order_id: &str, plan: &str) {
+    sqlx::query(
+        "insert into payments
+            (tenant_id, amount, method, gateway, gateway_reference, plan,
+             period_start, period_end)
+         values ($1, 79000, 'gateway', 'midtrans', $2, $3,
+                 current_date, current_date + interval '1 month')",
+    )
+    .bind(tenant_id)
+    .bind(order_id)
+    .bind(plan)
+    .execute(pool)
+    .await
+    .expect("gateway payment");
+}
+
+fn notification(order_id: &str, transaction_status: &str) -> Value {
+    let signature = nata_api::gateway::midtrans::sign(SERVER_KEY, order_id, "201", "79000.00");
+
+    json!({
+        "order_id": order_id,
+        "transaction_status": transaction_status,
+        "fraud_status": "accept",
+        "status_code": "201",
+        "gross_amount": "79000.00",
+        "signature_key": signature,
+    })
+}
+
+async fn notify(app: &Router, body: Value) -> (StatusCode, Value) {
+    call(app, "POST", "/billing/webhooks/midtrans", Some(body), None).await
+}
+
+async fn tenant_state(pool: &PgPool, tenant_id: Uuid) -> (String, Option<DateTime<Utc>>) {
+    sqlx::query_as("select plan, paid_until from tenants where id = $1")
+        .bind(tenant_id)
+        .fetch_one(pool)
+        .await
+        .expect("tenant")
+}
+
+async fn payment_state(pool: &PgPool, order_id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "select status from payments where gateway = 'midtrans' and gateway_reference = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await
+    .expect("payment")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_notification_with_a_bad_signature_is_refused(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+    let tenant_id = tenant_of(&app, token).await;
+
+    gateway_payment(&pool, tenant_id, "order-forged", "starter").await;
+
+    let mut body = notification("order-forged", "settlement");
+    body["signature_key"] = json!("forged");
+
+    let (status, _) = notify(&app, body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        payment_state(&pool, "order-forged").await.as_deref(),
+        Some("pending")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_settled_notification_activates_the_subscription(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+    let tenant_id = tenant_of(&app, token).await;
+
+    gateway_payment(&pool, tenant_id, "order-settled", "starter").await;
+
+    let (status, body) = notify(&app, notification("order-settled", "settlement")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (plan, paid_until) = tenant_state(&pool, tenant_id).await;
+    assert_eq!(plan, "starter");
+    assert!(paid_until.is_some(), "the subscription was not extended");
+
+    assert_eq!(
+        payment_state(&pool, "order-settled").await.as_deref(),
+        Some("verified")
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replayed_notification_does_not_double_credit(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+    let tenant_id = tenant_of(&app, token).await;
+
+    gateway_payment(&pool, tenant_id, "order-replay", "pro").await;
+
+    notify(&app, notification("order-replay", "settlement")).await;
+    let (_, first) = tenant_state(&pool, tenant_id).await;
+
+    let (status, _) = notify(&app, notification("order-replay", "settlement")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, second) = tenant_state(&pool, tenant_id).await;
+
+    assert_eq!(
+        first, second,
+        "a replay must not extend the subscription twice"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pending_notification_leaves_the_invoice_open(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+    let tenant_id = tenant_of(&app, token).await;
+
+    gateway_payment(&pool, tenant_id, "order-pending", "starter").await;
+
+    let (status, _) = notify(&app, notification("order-pending", "pending")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        payment_state(&pool, "order-pending").await.as_deref(),
+        Some("pending")
+    );
+    let (plan, paid_until) = tenant_state(&pool, tenant_id).await;
+    assert_eq!(plan, "trial");
+    assert!(paid_until.is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_expired_invoice_is_rejected_rather_than_activated(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+    let tenant_id = tenant_of(&app, token).await;
+
+    gateway_payment(&pool, tenant_id, "order-expired", "business").await;
+
+    let (status, _) = notify(&app, notification("order-expired", "expire")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(
+        payment_state(&pool, "order-expired").await.as_deref(),
+        Some("rejected")
+    );
+    let (plan, paid_until) = tenant_state(&pool, tenant_id).await;
+    assert_eq!(plan, "trial");
+    assert!(paid_until.is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_notification_for_an_unknown_invoice_is_ignored(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+
+    let (status, body) = notify(&app, notification("order-unknown", "settlement")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn checkout_is_refused_when_no_gateway_is_configured(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app(pool.clone(), otp.clone());
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/billing/checkout",
+        Some(json!({ "plan": "starter", "months": 1 })),
+        Some(token),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "gateway_not_configured");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn checkout_rejects_a_plan_that_cannot_be_bought(pool: PgPool) {
+    let otp = CaptureOtp::default();
+    let app = test_app_with_midtrans(pool.clone(), otp.clone(), SERVER_KEY);
+    let owner = signup(&app, &otp, "owner@example.test").await;
+    let token = owner["access_token"].as_str().expect("token");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/billing/checkout",
+        Some(json!({ "plan": "trial", "months": 1 })),
+        Some(token),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_plan");
 }

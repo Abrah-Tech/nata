@@ -91,6 +91,7 @@ pub fn state_with_secrets(
         jwt_ttl_seconds: 3_600,
         dev_otp_code: None,
         app_url: "https://nata.test".to_string(),
+        gateways: nata_api::gateway::Gateways::disabled(),
     }
 }
 
@@ -105,6 +106,22 @@ pub fn test_app_with_secrets(
     previous: Option<&str>,
 ) -> Router {
     router(state_with_secrets(pool, otp, current, previous))
+}
+
+/// An app with Midtrans configured, so a notification can be verified against
+/// the server key the test signed it with. No request leaves the process: the
+/// gateway client is only reached by the checkout route, which these tests do
+/// not call.
+pub fn test_app_with_midtrans(pool: PgPool, otp: CaptureOtp, server_key: &str) -> Router {
+    let mut state = state(pool, otp);
+    state.gateways = nata_api::gateway::Gateways::from_config(&nata_api::config::GatewayConfig {
+        midtrans: Some(nata_api::config::Midtrans {
+            server_key: server_key.to_string(),
+            sandbox: true,
+        }),
+    });
+
+    router(state)
 }
 
 pub async fn call(

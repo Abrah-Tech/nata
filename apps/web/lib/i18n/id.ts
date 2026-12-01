@@ -822,7 +822,7 @@ export const id: Dictionary = {
     },
     billing: {
       title: "Tagihan",
-      body: "Bayar lewat transfer, lalu catat di sini. Kami cek transfernya ke bank dan paket aktif saat permintaan berikutnya.",
+      body: "Bayar online dan paket aktif begitu pembayaran dikonfirmasi, atau catat transfer dan kami cek ke bank.",
       access: {
         active: "Aktif",
         grace: "Masa tenggang",
@@ -840,6 +840,12 @@ export const id: Dictionary = {
       recording: "Mencatat…",
       recorded: "Pembayaran tercatat. Kami akan memverifikasinya sebentar lagi.",
       failed: "Gagal mencatat pembayaran.",
+      checkout: "Bayar sekarang",
+      checkingOut: "Membuka halaman pembayaran…",
+      checkoutHint:
+        "Kamu diarahkan ke halaman Midtrans untuk bayar lewat QRIS, virtual account, atau e-wallet. Paket aktif begitu pembayaran dikonfirmasi.",
+      checkoutFailed:
+        "Halaman pembayaran tidak bisa dibuka. Coba lagi, atau catat transfer saja.",
       withdraw: "Batalkan",
       withdrawTitle: "Batalkan pembayaran?",
       withdrawConfirm:
@@ -853,6 +859,7 @@ export const id: Dictionary = {
         qris: "QRIS",
         cash: "Tunai",
         lainnya: "Lainnya",
+        gateway: "Online (Midtrans)",
       },
       status: {
         pending: "Menunggu",

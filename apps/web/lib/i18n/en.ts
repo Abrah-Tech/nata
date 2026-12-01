@@ -821,7 +821,7 @@ export const en = {
     },
     billing: {
       title: "Billing",
-      body: "Pay by transfer, then record it here. We check the transfer against the bank and the plan starts on your next request.",
+      body: "Pay online and the plan starts as soon as the payment is confirmed, or record a transfer and we will check it against the bank.",
       access: {
         active: "Active",
         grace: "Grace period",
@@ -839,6 +839,12 @@ export const en = {
       recording: "Recording…",
       recorded: "Payment recorded. We will verify it shortly.",
       failed: "Could not record the payment.",
+      checkout: "Pay now",
+      checkingOut: "Opening the payment page…",
+      checkoutHint:
+        "You are taken to a Midtrans page to pay by QRIS, virtual account, or e-wallet. The plan starts once the payment is confirmed.",
+      checkoutFailed:
+        "The payment page could not be opened. Try again, or record a transfer instead.",
       withdraw: "Withdraw",
       withdrawTitle: "Withdraw payment?",
       withdrawConfirm:
@@ -852,6 +858,7 @@ export const en = {
         qris: "QRIS",
         cash: "Cash",
         lainnya: "Other",
+        gateway: "Online (Midtrans)",
       },
       status: {
         pending: "Pending",

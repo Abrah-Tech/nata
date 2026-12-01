@@ -18,6 +18,9 @@ pub struct AuthContext {
     /// Whether the tenant may still write. Derived from its dates on every
     /// request, so a payment or a support extension applies immediately.
     pub access: Access,
+    /// The signer's contact, so a checkout can put a receipt on the invoice.
+    /// Null for a phone-only account.
+    pub email: Option<String>,
 }
 
 pub struct TenantSelection {
@@ -47,6 +50,7 @@ fn bearer(parts: &Parts) -> Result<&str, ApiError> {
 struct Session {
     role: Role,
     access: Access,
+    email: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -54,6 +58,7 @@ struct SessionRow {
     role: String,
     trial_ends_at: Option<DateTime<Utc>>,
     paid_until: Option<DateTime<Utc>>,
+    email: Option<String>,
 }
 
 /// Role and access in one round trip: both hang off the same membership row.
@@ -61,9 +66,10 @@ async fn load_session(pool: &PgPool, tenant_id: Uuid, user_id: Uuid) -> Result<S
     let mut tx = nata_db::begin_scoped(pool, Some(tenant_id), Some(user_id)).await?;
 
     let row: Option<SessionRow> = sqlx::query_as(
-        "select m.role, t.trial_ends_at, t.paid_until
+        "select m.role, t.trial_ends_at, t.paid_until, u.email
          from memberships m
          join tenants t on t.id = m.tenant_id
+         join users u on u.id = m.user_id
          where m.tenant_id = $1 and m.user_id = $2 and m.status = 'active'",
     )
     .bind(tenant_id)
@@ -81,6 +87,7 @@ async fn load_session(pool: &PgPool, tenant_id: Uuid, user_id: Uuid) -> Result<S
             .parse()
             .map_err(|_| ApiError::Unauthorized("invalid_role"))?,
         access: access_state(row.trial_ends_at, row.paid_until, Utc::now()),
+        email: row.email,
     })
 }
 
@@ -129,6 +136,7 @@ impl FromRequestParts<AppState> for AuthContext {
             tenant_id,
             role: session.role,
             access: session.access,
+            email: session.email,
         })
     }
 }

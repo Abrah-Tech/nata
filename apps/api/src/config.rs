@@ -27,6 +27,23 @@ pub struct Config {
     /// contact: it is the one notification the product sends with no tenant
     /// behind it, and the only reason a machine pages a human.
     pub ops_alert: Option<OpsAlert>,
+    /// Payment gateways. Empty means billing stays manual.
+    pub gateway: GatewayConfig,
+}
+
+/// Payment providers. A provider is present only when its key is set, so a
+/// deployment without a gateway boots and the manual path still works.
+#[derive(Default)]
+pub struct GatewayConfig {
+    pub midtrans: Option<Midtrans>,
+}
+
+pub struct Midtrans {
+    pub server_key: String,
+    /// Sandbox until the deployment says otherwise. A production key pointed at
+    /// the sandbox fails loudly, which is the safer default than a sandbox key
+    /// pointed at production.
+    pub sandbox: bool,
 }
 
 /// One operator contact on a channel the product already speaks.
@@ -124,6 +141,41 @@ impl Config {
                 env_string("OPS_ALERT_TO"),
                 env_string("OPS_ALERT_CHANNEL").as_deref(),
             ),
+            gateway: gateway_config(),
+        }
+    }
+}
+
+/// `MIDTRANS_SERVER_KEY` turns the gateway on; without it billing is manual.
+fn gateway_config() -> GatewayConfig {
+    let server_key = env_string("MIDTRANS_SERVER_KEY");
+    let sandbox = env_string("MIDTRANS_SANDBOX")
+        .as_deref()
+        .and_then(parse_bool);
+
+    GatewayConfig {
+        midtrans: midtrans(server_key, sandbox),
+    }
+}
+
+fn midtrans(server_key: Option<String>, sandbox: Option<bool>) -> Option<Midtrans> {
+    server_key.map(|server_key| Midtrans {
+        server_key,
+        // Sandbox is the default because the alternative — charging a real
+        // card because a flag was forgotten — is the worse mistake.
+        sandbox: sandbox.unwrap_or(true),
+    })
+}
+
+/// Reads a boolean flag. Unknown text is `None` and warned about, so a typo
+/// falls back to the sandbox rather than to production.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        other => {
+            tracing::warn!(value = other, "expected a boolean; defaulting to sandbox");
+            None
         }
     }
 }
@@ -236,5 +288,33 @@ mod tests {
     #[test]
     fn no_recipient_means_no_report() {
         assert_eq!(ops_alert(None, None), None);
+    }
+
+    #[test]
+    fn no_server_key_means_billing_stays_manual() {
+        assert!(midtrans(None, None).is_none());
+    }
+
+    #[test]
+    fn the_sandbox_is_the_default() {
+        let gateway = midtrans(Some("SB-Mid-server-key".to_string()), None).expect("gateway");
+
+        assert_eq!(gateway.server_key, "SB-Mid-server-key");
+        assert!(gateway.sandbox);
+    }
+
+    #[test]
+    fn production_is_opt_in() {
+        let gateway = midtrans(Some("Mid-server-key".to_string()), Some(false)).expect("gateway");
+
+        assert!(!gateway.sandbox);
+    }
+
+    #[test]
+    fn a_typo_does_not_silently_mean_production() {
+        assert_eq!(parse_bool("nope"), None);
+        assert_eq!(parse_bool("false"), Some(false));
+        assert_eq!(parse_bool("TRUE"), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
     }
 }

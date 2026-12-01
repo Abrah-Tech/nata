@@ -646,3 +646,42 @@ async fn production_is_scoped_to_the_active_tenant(pool: PgPool) {
         "a consumption cannot be attached to another tenant's order"
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn payments_are_scoped_to_the_active_tenant(pool: PgPool) {
+    install_app_role(&pool).await;
+
+    let tenant_a = seed_tenant(&pool, "kappa").await;
+    let tenant_b = seed_tenant(&pool, "lambda").await;
+
+    for (tenant_id, reference) in [
+        (tenant_a.tenant_id, "ord-kappa"),
+        (tenant_b.tenant_id, "ord-lambda"),
+    ] {
+        sqlx::query(
+            "insert into payments
+                 (tenant_id, amount, method, reference, plan, period_start, period_end,
+                  status, gateway, gateway_reference)
+             values ($1, 79000, 'gateway', $2, 'starter', current_date,
+                     current_date + interval '30 days', 'pending', 'midtrans', $2)",
+        )
+        .bind(tenant_id)
+        .bind(reference)
+        .execute(&pool)
+        .await
+        .expect("insert payment");
+    }
+
+    let mut tx = begin_as(&pool, tenant_a.tenant_id, tenant_a.owner_id).await;
+
+    let references: Vec<Option<String>> =
+        sqlx::query("select gateway_reference from payments order by gateway_reference")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("read payments")
+            .iter()
+            .map(|row| row.get("gateway_reference"))
+            .collect();
+
+    assert_eq!(references, vec![Some("ord-kappa".to_string())]);
+}

@@ -70,6 +70,7 @@ export default function SettingsPage() {
   const [payMethod, setPayMethod] = useState<string>("transfer");
   const [payReference, setPayReference] = useState("");
   const [paying, setPaying] = useState(false);
+  const [checkingOut, setCheckingOut] = useState(false);
   const [pendingWithdraw, setPendingWithdraw] = useState<Payment | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -211,6 +212,33 @@ export default function SettingsPage() {
       setPaymentError(t.settings.billing.failed);
     } finally {
       setPaying(false);
+    }
+  }
+
+  /**
+   * Opens the gateway invoice and sends the payer to the hosted page. The
+   * subscription is extended by the gateway's notification, not by this
+   * response, so there is nothing to refresh here.
+   */
+  async function checkout() {
+    const token = readToken();
+    if (!token || checkingOut) return;
+
+    if (!Number.isInteger(months) || months < MIN_MONTHS || months > MAX_MONTHS) {
+      setPaymentError(t.settings.billing.errors.invalidMonths);
+      return;
+    }
+
+    setCheckingOut(true);
+    setPaymentError(null);
+
+    try {
+      const result = await api.checkout(token, { plan: payPlan, months });
+      window.location.assign(result.redirect_url);
+    } catch {
+      setPaymentError(t.settings.billing.checkoutFailed);
+    } finally {
+      setCheckingOut(false);
     }
   }
 
@@ -664,19 +692,36 @@ export default function SettingsPage() {
                     </p>
                   )}
 
+                  <p className="text-2xs leading-snug text-ink-3">
+                    {t.settings.billing.checkoutHint}
+                  </p>
+
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <span className="text-sm font-bold tabular-nums">
                       {t.settings.billing.total}: {formatMoney(total, locale)}
                     </span>
-                    <Button
-                      type="submit"
-                      aria-disabled={paying ? true : undefined}
-                      aria-busy={paying ? true : undefined}
-                    >
-                      {paying
-                        ? t.settings.billing.recording
-                        : t.settings.billing.record}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="submit"
+                        aria-disabled={paying ? true : undefined}
+                        aria-busy={paying ? true : undefined}
+                      >
+                        {paying
+                          ? t.settings.billing.recording
+                          : t.settings.billing.record}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={() => void checkout()}
+                        aria-disabled={checkingOut ? true : undefined}
+                        aria-busy={checkingOut ? true : undefined}
+                      >
+                        {checkingOut
+                          ? t.settings.billing.checkingOut
+                          : t.settings.billing.checkout}
+                      </Button>
+                    </div>
                   </div>
                 </form>
 

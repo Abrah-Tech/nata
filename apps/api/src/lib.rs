@@ -7,6 +7,7 @@ pub mod billing;
 pub mod config;
 pub mod dashboard;
 pub mod error;
+pub mod gateway;
 pub mod master;
 pub mod notify;
 pub mod onboarding;
@@ -52,6 +53,8 @@ pub struct AppState {
     pub dev_otp_code: Option<String>,
     /// Public origin used for the link at the foot of an alert digest.
     pub app_url: String,
+    /// Payment providers. Empty means the manual billing path is the only one.
+    pub gateways: gateway::Gateways,
 }
 
 impl AppState {
