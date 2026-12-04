@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import { formatDate } from "@/lib/format";
 import { fill, type Dictionary, type Locale } from "@/lib/i18n";
 import { readToken } from "@/lib/session";
@@ -39,7 +40,7 @@ function errorCopy(t: Dictionary, cause: unknown): string {
     }
   }
 
-  return copy.failed;
+  return apiErrorCopy(t, cause, copy.failed);
 }
 
 export function WarehousesSection({ locale, readOnly, t }: Props) {

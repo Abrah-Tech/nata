@@ -1,11 +1,12 @@
 import { ApiError } from "@nata/api-client";
 
+import { apiErrorCopy } from "@/lib/api-error";
 import type { Dictionary } from "@/lib/i18n";
 
 /** Maps a finished-goods correction error code to copy the user can act on. */
 export function batchError(t: Dictionary, cause: unknown): string {
   if (!(cause instanceof ApiError)) {
-    return t.batches.errors.generic;
+    return apiErrorCopy(t, cause, t.batches.errors.generic);
   }
 
   switch (cause.code) {
@@ -20,6 +21,6 @@ export function batchError(t: Dictionary, cause: unknown): string {
     case "permission_denied":
       return t.batches.errors.forbidden;
     default:
-      return t.batches.errors.generic;
+      return apiErrorCopy(t, cause, t.batches.errors.generic);
   }
 }

@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import {
   formatDate,
   formatMoney,
@@ -64,7 +65,7 @@ function productionError(t: Dictionary, cause: unknown): string {
     }
   }
 
-  return t.production.errors.generic;
+  return apiErrorCopy(t, cause, t.production.errors.generic);
 }
 
 export default function ProductionPage() {

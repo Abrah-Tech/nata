@@ -1,5 +1,6 @@
 import { ApiError } from "@nata/api-client";
 
+import { apiErrorCopy } from "@/lib/api-error";
 import type { Dictionary } from "@/lib/i18n";
 
 /**
@@ -8,7 +9,9 @@ import type { Dictionary } from "@/lib/i18n";
  * usable instead of surfacing a raw identifier.
  */
 export function teamError(t: Dictionary, cause: unknown): string {
-  if (!(cause instanceof ApiError)) return t.team.errors.generic;
+  if (!(cause instanceof ApiError)) {
+    return apiErrorCopy(t, cause, t.team.errors.generic);
+  }
 
   switch (cause.code) {
     case "contact_required":
@@ -42,6 +45,6 @@ export function teamError(t: Dictionary, cause: unknown): string {
     case "permission_denied":
       return t.team.errors.forbidden;
     default:
-      return t.team.errors.generic;
+      return apiErrorCopy(t, cause, t.team.errors.generic);
   }
 }

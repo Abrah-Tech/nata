@@ -15,6 +15,7 @@ import { Field, FormError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import { normalizeDecimal } from "@/lib/format";
 import { fill, useI18n, type Dictionary } from "@/lib/i18n";
 import { readToken } from "@/lib/session";
@@ -65,7 +66,7 @@ function recipeError(t: Dictionary, cause: unknown): string {
     }
   }
 
-  return t.products.errors.generic;
+  return apiErrorCopy(t, cause, t.products.errors.generic);
 }
 
 const ROW_GRID =

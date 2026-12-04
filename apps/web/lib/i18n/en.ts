@@ -2,6 +2,10 @@
 // object, so a missing or extra key is a compile error and fails the build.
 
 export const en = {
+  errors: {
+    subscriptionExpired:
+      "Your subscription has ended, so the app is read-only. Renew it from the Billing page — your data is unchanged.",
+  },
   common: {
     appName: "Nata",
     tagline: "The production app for food businesses",

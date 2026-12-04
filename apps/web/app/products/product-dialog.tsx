@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Field, FormError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import { normalizeDecimal } from "@/lib/format";
 import { useI18n, type Dictionary } from "@/lib/i18n";
 import { readToken } from "@/lib/session";
@@ -33,7 +34,7 @@ function productError(t: Dictionary, cause: unknown): string {
     }
   }
 
-  return t.products.errors.generic;
+  return apiErrorCopy(t, cause, t.products.errors.generic);
 }
 
 export function ProductDialog({ product, onClose, onSaved }: Props) {
