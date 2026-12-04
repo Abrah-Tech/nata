@@ -59,26 +59,32 @@ Neon memberi satu role owner (mis. `neondb_owner`). Nata memakai dua role:
 | owner (`neondb_owner`) | `nata-migrate` saja | DDL: migrations + grants |
 | `nata_app` | `nata-api` | DML + execute fungsi auth, RLS aktif |
 
-Ambil **Direct connection string** (host tanpa `-pooler`) dari dashboard Neon,
-lalu siapkan `/etc/nata.env`:
+Ambil **Direct connection string** (host tanpa `-pooler`) dari dashboard Neon.
+
+`/etc/nata.env` **tidak ditulis tangan**. File itu dirender sops dari repo
+[nixos](https://github.com/arifinoid/nixos) setiap `nixos-rebuild switch`
+(`nix/modules/nixos/vps-nata.nix` + `secrets/secret.yaml`), mode `0400 root`.
+Variabel baru ditambahkan di sana; editan manual di host akan tertimpa
+activation berikutnya dan diam-diam menghilang.
+
+Secret Nata diset sekali di repo `nixos`:
 
 ```bash
-# di mesin lokal
-cp deploy/vps/env.example /tmp/nata.env
-# isi DATABASE_URL (nata_app), MIGRATE_DATABASE_URL (owner),
-# NATA_APP_PASSWORD (sama dengan password DATABASE_URL), JWT_SECRET
-ssh root@VPS 'install -m 600 /dev/stdin /etc/nata.env' < /tmp/nata.env
-rm /tmp/nata.env
+sops --set '["nata_database_url"] "postgres://nata_app:...@host/db?sslmode=require"' secrets/secret.yaml
+sops --set '["nata_migrate_database_url"] "postgres://owner:...@host/db?sslmode=require"' secrets/secret.yaml
+sops --set '["nata_app_password"] "PASSWORD_DALAM_DATABASE_URL"' secrets/secret.yaml
+sops --set '["nata_jwt_secret"] "'"$(openssl rand -hex 32)"'"' secrets/secret.yaml
+git commit -am "chore: nata credentials" && git push
+```
+
+lalu aktifkan di VPS:
+
+```bash
+nixos-rebuild switch
 ```
 
 Role `nata_app` belum ada saat pertama; `grant.sql` yang membuatnya (butuh
-`NATA_APP_PASSWORD`). Jadi `DATABASE_URL` boleh ditulis lebih dulu.
-
-`JWT_SECRET` harus acak, misal:
-
-```bash
-openssl rand -hex 32
-```
+`NATA_APP_PASSWORD`). Jadi `nata_database_url` boleh diset lebih dulu.
 
 > **Catatan Neon:** `sslmode=require` wajib. Kalau connection string membawa
 > `channel_binding=...`, hapus parameter itu (sqlx tidak memakainya).
@@ -347,10 +353,21 @@ diset.
 
 **Siapkan di dashboard Midtrans** (sandbox dulu, production kemudian):
 
-1. `MIDTRANS_SERVER_KEY` dari menu Settings → API Access, masukkan ke
-   `/etc/nata.env`.
-2. Biarkan `MIDTRANS_SANDBOX=true` selama masih sandbox. Sandbox adalah default
-   kalau variabel itu tidak diset.
+1. `MIDTRANS_SERVER_KEY` dari dashboard Midtrans (sidebar **Settings → Access
+   Keys**), lalu simpan sebagai secret sops di repo `nixos` — bukan di host:
+
+   ```bash
+   sops --set '["nata_midtrans_server_key"] "Mid-server-..."' secrets/secret.yaml
+   git commit -am "feat: midtrans server key" && git push
+   nixos-rebuild switch
+   ```
+
+   Host production memakai `MIDTRANS_SANDBOX=false` (di-hardcode di
+   `vps-nata.nix`). Untuk sandbox, set `true` di sana dan pakai key sandbox
+   (`SB-Mid-server-...`). Sandbox adalah default kalau variabel itu tidak
+   diset, jadi production **wajib** menyetelnya.
+2. Secret kosong berarti gateway mati dan billing tetap manual; API mengabaikan
+   `MIDTRANS_SERVER_KEY` yang kosong.
 3. **Notification URL** (Settings → Snap Preferences, atau Core API → Notification
    URL):
    `https://nata.arifinoid.web.id/api/billing/webhooks/midtrans`
