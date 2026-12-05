@@ -36,6 +36,7 @@ import { useMe } from "@/lib/use-me";
 import { cn } from "@/lib/utils";
 
 import { AppShell } from "../app-shell";
+import { AiSection } from "./ai-section";
 import { AuditSection } from "./audit-list";
 import { AlertsSection } from "./alerts-section";
 import { Intro } from "./intro";
@@ -767,6 +768,8 @@ export default function SettingsPage() {
             )}
 
             <WarehousesSection locale={locale} readOnly={!canManage} t={t} />
+
+            <AiSection locale={locale} readOnly={!canManage} t={t} />
 
             <AlertsSection locale={locale} readOnly={!canManage} t={t} />
 
