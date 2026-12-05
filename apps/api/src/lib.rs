@@ -1,5 +1,6 @@
 //! HTTP layer for Nata. This is the only place that owns server behavior.
 
+pub mod ai;
 pub mod alerts;
 pub mod audit;
 pub mod auth;
@@ -72,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/api-docs/openapi.json", get(openapi))
         .route("/dashboard", get(dashboard::overview))
+        .merge(ai::routes())
         .merge(alerts::routes())
         .merge(audit::routes())
         .merge(auth::routes())
