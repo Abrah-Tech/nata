@@ -513,6 +513,30 @@ export type TenantSettingsUpdate = {
   usage_window_days?: number;
 };
 
+/**
+ * Where the AI assistant calls, and whether it is on.
+ *
+ * There is no key field on purpose: the model key lives on the device and is
+ * never sent to the API, so it cannot be read back here.
+ */
+export type AiSettings = {
+  provider: string | null;
+  base_url: string | null;
+  model: string | null;
+  enabled: boolean;
+  enabled_at: string | null;
+  enabled_by: string | null;
+  enabled_by_name: string | null;
+};
+
+/** Omitted fields keep their stored value. */
+export type AiSettingsUpdate = {
+  provider?: string;
+  base_url?: string;
+  model?: string;
+  enabled?: boolean;
+};
+
 export type ProductionConsumption = {
   batch_id: string;
   material_id: string;
@@ -1229,6 +1253,21 @@ export class ApiClient {
     body: TenantSettingsUpdate,
   ): Promise<TenantSettings> {
     return this.request<TenantSettings>("/settings", {
+      method: "PUT",
+      token,
+      body,
+    });
+  }
+
+  getAiSettings(token: string): Promise<AiSettings> {
+    return this.request<AiSettings>("/ai/settings", { token });
+  }
+
+  updateAiSettings(
+    token: string,
+    body: AiSettingsUpdate,
+  ): Promise<AiSettings> {
+    return this.request<AiSettings>("/ai/settings", {
       method: "PUT",
       token,
       body,

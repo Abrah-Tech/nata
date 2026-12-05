@@ -452,6 +452,27 @@ the permission boundary, the tenant boundary, and that each bundle quotes the
 endpoint it is named after. The API contract is not generated into
 `packages/api-client` yet, because nothing consumes it until P5-03.
 
+**Status (2026-12-05):** P5-01 is built. Migration `0025_tenant_ai_settings.sql`
+adds `ai_provider`, `ai_base_url`, `ai_model`, `ai_enabled`, `ai_enabled_at`, and
+`ai_enabled_by` to `tenants` — there is no key column, so no key byte can reach
+the API or its logs. `GET /ai/settings` is open to any member (the endpoint and
+model are not secrets and the screen shows them before the key is entered);
+`PUT /ai/settings` requires `tenant_manage`. Enabling refuses an incomplete
+configuration with `400 ai_incomplete`, and the `false→true` / `true→false`
+transitions write `ai.enabled` / `ai.disabled` rows in `audit_logs` with the
+actor and the provider; disabling clears the live consent because the audit log
+already keeps the history. The shell keeps the key in the OS credential store
+(`tauri-plugin-keyring-store`) behind `ai_key_save` / `ai_key_load` /
+`ai_key_remove`, registered in `apps/shell/src-tauri/src/lib.rs`. The web build
+has no such store, so `apps/web/lib/ai-storage.ts` falls back to `localStorage`
+and `app/settings/ai-section.tsx` says the web storage is weaker; the key field
+and the enable switch sit beside the provider form, and the switch stays off
+until a key is present. The contract is generated into `packages/api-client`
+(`getAiSettings`, `updateAiSettings`). `apps/api/tests/ai_settings.rs` proves the
+permission boundary, the tenant boundary, the consent rows, and that no key field
+or column exists; `apps/web/tests/ai-storage.test.ts` proves which store each
+runtime uses.
+
 ---
 
 ## Cross-cutting tracks

@@ -1,9 +1,14 @@
-//! Tenant-scoped context bundles for the AI assistant (P5-02).
+//! AI assistant settings and tenant-scoped context bundles (P5-01, P5-02).
 //!
 //! The assistant runs on the customer's own model and keeps its key on the
-//! device (D13), so the server never sees a prompt, a key, or a model call. Its
-//! only role is to expose a bounded snapshot of the ledger per topic, which the
-//! client assembles into the prompt. Every number is one the screens already
+//! device (D13), so the server never sees a prompt, a key, or a model call. It
+//! stores only where the assistant should call — provider, endpoint, model — and
+//! whether it is on, plus the consent row that says who switched it. There is no
+//! key field in the contract and no key column in the schema, so a key byte
+//! cannot reach the API or its logs.
+//!
+//! Its other role is to expose a bounded snapshot of the ledger per topic, which
+//! the client assembles into the prompt. Every number is one the screens already
 //! compute: production suggestions, purchasing recommendations, and product
 //! margin are the same functions the endpoints call, so the assistant can never
 //! quietly disagree with the report.
@@ -20,13 +25,14 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use nata_domain::AiTopic;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::auth::guard::{CanManageTenant, Require};
 use crate::auth::AuthContext;
 use crate::{error::ApiError, production, purchasing, reports, AppState};
 
@@ -445,6 +451,266 @@ async fn purchasing_context(
     })
 }
 
+/// Matches the length check the settings endpoint applies.
+const MAX_PROVIDER_LEN: usize = 80;
+const MAX_BASE_URL_LEN: usize = 200;
+const MAX_MODEL_LEN: usize = 120;
+
+/// Where the assistant calls, and whether it is on.
+///
+/// There is deliberately no key field: the key lives on the device and is never
+/// sent here, so it cannot leak through this response or a log.
+#[derive(Debug, Serialize)]
+pub struct AiSettingsView {
+    /// Display name of the OpenAI-compatible provider.
+    pub provider: Option<String>,
+    /// Endpoint the client calls. The key is attached on the device.
+    pub base_url: Option<String>,
+    /// Model id the client sends.
+    pub model: Option<String>,
+    pub enabled: bool,
+    pub enabled_at: Option<DateTime<Utc>>,
+    pub enabled_by: Option<Uuid>,
+    pub enabled_by_name: Option<String>,
+}
+
+/// Every field is optional so one screen can save one value without sending the
+/// others back. Omitted fields keep their stored value; a field that is sent
+/// must not be empty.
+#[derive(Debug, Deserialize)]
+pub struct AiSettingsUpdate {
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+type SettingsRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<DateTime<Utc>>,
+    Option<Uuid>,
+    Option<String>,
+);
+
+/// The same columns without the actor's name, as the update path locks them.
+type LockedSettingsRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<DateTime<Utc>>,
+    Option<Uuid>,
+);
+
+/// Any member may read where the assistant calls: the endpoint and model are
+/// not secrets, and the screen has to show them before the key is entered.
+pub async fn get_ai_settings(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<AiSettingsView>, ApiError> {
+    let db = state.db()?;
+    let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+
+    let view = read_settings(&mut tx, auth.tenant_id).await?;
+
+    tx.commit().await?;
+
+    Ok(Json(view))
+}
+
+/// Saves the assistant settings. Only an owner or admin may change them, and
+/// enabling or disabling writes the consent row in `audit_logs`.
+pub async fn update_ai_settings(
+    State(state): State<AppState>,
+    guard: Require<CanManageTenant>,
+    Json(body): Json<AiSettingsUpdate>,
+) -> Result<Json<AiSettingsView>, ApiError> {
+    let auth = guard.auth;
+
+    let provider = normalize_field(body.provider, MAX_PROVIDER_LEN, "invalid_provider")?;
+    let base_url = normalize_base_url(body.base_url)?;
+    let model = normalize_field(body.model, MAX_MODEL_LEN, "invalid_model")?;
+    let enabled = body.enabled;
+
+    let db = state.db()?;
+    let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+
+    // Read the current values first: the audit entry is the only record of who
+    // enabled the assistant and what changed.
+    let (
+        previous_provider,
+        previous_base_url,
+        previous_model,
+        previous_enabled,
+        previous_enabled_at,
+        previous_enabled_by,
+    ): LockedSettingsRow = sqlx::query_as(
+        "select ai_provider, ai_base_url, ai_model, ai_enabled,
+                ai_enabled_at, ai_enabled_by
+         from tenants where id = $1 for update",
+    )
+    .bind(auth.tenant_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let next_provider = provider.or(previous_provider.clone());
+    let next_base_url = base_url.or(previous_base_url);
+    let next_model = model.or(previous_model);
+    let next_enabled = enabled.unwrap_or(previous_enabled);
+
+    // An assistant with nowhere to call is not enabled, it is a screen that
+    // fails later. Refuse the transition rather than storing a broken setting.
+    if next_enabled && (next_provider.is_none() || next_base_url.is_none() || next_model.is_none())
+    {
+        return Err(ApiError::BadRequest("ai_incomplete"));
+    }
+
+    let (enabled_at, enabled_by) = match (previous_enabled, next_enabled) {
+        // Enabling records fresh consent; disabling clears it, because the
+        // audit log keeps the history and the live setting should not claim an
+        // assistant is on when it is off.
+        (false, true) => (Some(Utc::now()), Some(auth.user_id)),
+        (true, false) => (None, None),
+        _ => (previous_enabled_at, previous_enabled_by),
+    };
+
+    sqlx::query(
+        "update tenants
+         set ai_provider = $2,
+             ai_base_url = $3,
+             ai_model = $4,
+             ai_enabled = $5,
+             ai_enabled_at = $6,
+             ai_enabled_by = $7,
+             updated_at = now()
+         where id = $1",
+    )
+    .bind(auth.tenant_id)
+    .bind(&next_provider)
+    .bind(&next_base_url)
+    .bind(&next_model)
+    .bind(next_enabled)
+    .bind(enabled_at)
+    .bind(enabled_by)
+    .execute(&mut *tx)
+    .await?;
+
+    match (previous_enabled, next_enabled) {
+        (false, true) => {
+            nata_db::audit::record(
+                &mut tx,
+                auth.tenant_id,
+                Some(auth.user_id),
+                "ai.enabled",
+                "tenant",
+                Some(auth.tenant_id),
+                Some(serde_json::json!({
+                    "provider": next_provider,
+                    "base_url": next_base_url,
+                    "model": next_model,
+                })),
+            )
+            .await?;
+        }
+        (true, false) => {
+            nata_db::audit::record(
+                &mut tx,
+                auth.tenant_id,
+                Some(auth.user_id),
+                "ai.disabled",
+                "tenant",
+                Some(auth.tenant_id),
+                Some(serde_json::json!({ "provider": previous_provider })),
+            )
+            .await?;
+        }
+        _ => {}
+    }
+
+    let view = read_settings(&mut tx, auth.tenant_id).await?;
+
+    tx.commit().await?;
+
+    Ok(Json(view))
+}
+
+async fn read_settings(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> Result<AiSettingsView, ApiError> {
+    let row: SettingsRow = sqlx::query_as(
+        "select t.ai_provider, t.ai_base_url, t.ai_model, t.ai_enabled,
+                t.ai_enabled_at, t.ai_enabled_by, u.name as enabled_by_name
+         from tenants t
+         left join users u on u.id = t.ai_enabled_by
+         where t.id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let (provider, base_url, model, enabled, enabled_at, enabled_by, enabled_by_name) = row;
+
+    Ok(AiSettingsView {
+        provider,
+        base_url,
+        model,
+        enabled,
+        enabled_at,
+        enabled_by,
+        enabled_by_name,
+    })
+}
+
+/// Trims a field and checks its length. `None` means the caller omitted it, so
+/// the stored value stands; a field that is sent must not be blank.
+fn normalize_field(
+    value: Option<String>,
+    max: usize,
+    code: &'static str,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+
+    let trimmed = value.trim();
+
+    if trimmed.is_empty() || trimmed.len() > max {
+        return Err(ApiError::BadRequest(code));
+    }
+
+    Ok(Some(trimmed.to_string()))
+}
+
+/// A base URL has to be an http(s) endpoint with no whitespace. The client
+/// validates the same rule, but the server is the one that stores it.
+fn normalize_base_url(value: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+
+    let trimmed = value.trim();
+
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest("invalid_base_url"));
+    }
+
+    let scheme = trimmed.to_ascii_lowercase();
+    let is_http = scheme.starts_with("http://") || scheme.starts_with("https://");
+    let has_space = trimmed.chars().any(char::is_whitespace);
+
+    if !is_http || has_space || trimmed.len() > MAX_BASE_URL_LEN {
+        return Err(ApiError::BadRequest("invalid_base_url"));
+    }
+
+    Ok(Some(trimmed.to_string()))
+}
+
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/ai/context/{topic}", get(context))
+    Router::new()
+        .route("/ai/context/{topic}", get(context))
+        .route("/ai/settings", get(get_ai_settings).put(update_ai_settings))
 }

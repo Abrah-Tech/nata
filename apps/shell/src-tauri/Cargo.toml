@@ -14,4 +14,5 @@ tauri-build = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = [] }
+tauri-plugin-keyring-store = "0.3"
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }

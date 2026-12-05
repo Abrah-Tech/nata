@@ -1,4 +1,46 @@
+use tauri_plugin_keyring_store::KeyringExt;
 use tauri_plugin_sql::{Migration, MigrationKind};
+
+/// The OS credential-store entry that holds the customer's model key.
+///
+/// The key never leaves the device and is never sent to the API, so this is the
+/// only copy. The web build keeps it in local storage instead and says so.
+const AI_KEY_ACCOUNT: &str = "nata.ai.api_key";
+
+// These are application commands, not plugin commands, and the webview is the
+// app's own local frontend, so they are reachable without a capability entry.
+// The keyring calls below are Rust-side plugin state, not IPC, so they need no
+// permission either.
+
+#[tauri::command]
+fn ai_key_save(app: tauri::AppHandle, key: String) -> Result<(), String> {
+    let key = key.trim().to_string();
+
+    if key.is_empty() {
+        return Err("empty key".to_string());
+    }
+
+    app.keyring()
+        .store
+        .set_password(AI_KEY_ACCOUNT, &key)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn ai_key_load(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    app.keyring()
+        .store
+        .get_password(AI_KEY_ACCOUNT)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn ai_key_remove(app: tauri::AppHandle) -> Result<(), String> {
+    app.keyring()
+        .store
+        .delete(AI_KEY_ACCOUNT)
+        .map_err(|error| error.to_string())
+}
 
 /// Local queue for documents recorded while offline.
 ///
@@ -48,11 +90,17 @@ fn migrations() -> Vec<Migration> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_keyring_store::init())
         .plugin(
             tauri_plugin_sql::Builder::default()
                 .add_migrations("sqlite:nata.db", migrations())
                 .build(),
         )
+        .invoke_handler(tauri::generate_handler![
+            ai_key_save,
+            ai_key_load,
+            ai_key_remove
+        ])
         .run(tauri::generate_context!())
         .expect("error while running the Tauri application");
 }
