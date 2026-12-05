@@ -802,13 +802,25 @@ pub async fn suggestions(
 
     let db = state.db()?;
     let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+    let view = suggestions_data(&mut tx, auth.tenant_id, days_ahead).await?;
+    tx.commit().await?;
 
+    Ok(Json(view))
+}
+
+/// The suggestion list, shared with the AI production context so the assistant
+/// explains exactly the numbers the screen shows instead of a second plan.
+pub(crate) async fn suggestions_data(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    days_ahead: i32,
+) -> Result<SuggestionsView, ApiError> {
     // The same window the shopping list and the reports use: one setting, one
     // explanation, so the numbers on different screens cannot disagree.
     let (window_days,): (i32,) =
         sqlx::query_as("select usage_window_days from tenants where id = $1")
-            .bind(auth.tenant_id)
-            .fetch_one(&mut *tx)
+            .bind(tenant_id)
+            .fetch_one(&mut **tx)
             .await?;
 
     let rows: Vec<SuggestionRow> = sqlx::query_as(
@@ -833,12 +845,10 @@ pub async fn suggestions(
          where p.tenant_id = $1 and p.is_active and p.current_recipe_id is not null
          order by p.name",
     )
-    .bind(auth.tenant_id)
+    .bind(tenant_id)
     .bind(window_days)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-
-    tx.commit().await?;
 
     let mut products = Vec::with_capacity(rows.len());
 
@@ -873,11 +883,11 @@ pub async fn suggestions(
             .then_with(|| a.product_name.cmp(&b.product_name))
     });
 
-    Ok(Json(SuggestionsView {
+    Ok(SuggestionsView {
         days_ahead,
         window_days,
         products,
-    }))
+    })
 }
 
 pub fn routes() -> Router<AppState> {

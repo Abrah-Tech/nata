@@ -14,6 +14,7 @@ use axum::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use nata_core::reorder::{average_daily_usage, reorder_plan, ReorderInput};
@@ -66,12 +67,23 @@ pub async fn recommendations(
     let auth = guard.auth;
     let db = state.db()?;
     let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
+    let list = recommendation_data(&mut tx, auth.tenant_id).await?;
+    tx.commit().await?;
 
+    Ok(Json(list))
+}
+
+/// The recommendations, shared with the AI purchasing context so the assistant
+/// explains the same list the screen shows instead of a second formula.
+pub(crate) async fn recommendation_data(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> Result<RecommendationList, ApiError> {
     // The tenant decides how much history counts. Thirty days is the default.
     let (window_days,): (i32,) =
         sqlx::query_as("select usage_window_days from tenants where id = $1")
-            .bind(auth.tenant_id)
-            .fetch_one(&mut *tx)
+            .bind(tenant_id)
+            .fetch_one(&mut **tx)
             .await?;
 
     let materials: Vec<MaterialRow> = sqlx::query_as(
@@ -83,8 +95,8 @@ pub async fn recommendations(
          where m.tenant_id = $1 and m.is_active
          order by m.name",
     )
-    .bind(auth.tenant_id)
-    .fetch_all(&mut *tx)
+    .bind(tenant_id)
+    .fetch_all(&mut **tx)
     .await?;
 
     // Expired stock is not usable, so it must not reduce the recommendation:
@@ -96,8 +108,8 @@ pub async fn recommendations(
            and (expires_at is null or expires_at >= current_date)
          group by material_id",
     )
-    .bind(auth.tenant_id)
-    .fetch_all(&mut *tx)
+    .bind(tenant_id)
+    .fetch_all(&mut **tx)
     .await?
     .into_iter()
     .collect();
@@ -113,15 +125,13 @@ pub async fn recommendations(
            and m.created_at >= now() - make_interval(days => $2)
          group by b.material_id",
     )
-    .bind(auth.tenant_id)
+    .bind(tenant_id)
     .bind(window_days)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?
     .into_iter()
     .map(|(material_id, used, movements)| (material_id, (used, movements)))
     .collect();
-
-    tx.commit().await?;
 
     let mut items = Vec::new();
 
@@ -177,7 +187,7 @@ pub async fn recommendations(
             .then_with(|| left.material_name.cmp(&right.material_name))
     });
 
-    Ok(Json(RecommendationList { window_days, items }))
+    Ok(RecommendationList { window_days, items })
 }
 
 /// Price history for one ingredient, grouped by the supplier it was bought from.
@@ -217,7 +227,10 @@ pub struct PurchasePrice {
     pub total: Decimal,
 }
 
+/// One receipt: `(material_id, batch_id, received_at, qty_received, unit_cost,
+/// supplier_id, supplier_name)`.
 type BatchPriceRow = (
+    Uuid,
     Uuid,
     chrono::NaiveDate,
     Decimal,
@@ -235,42 +248,84 @@ pub async fn price_history(
     let db = state.db()?;
     let mut tx = nata_db::begin_scoped(db, Some(auth.tenant_id), Some(auth.user_id)).await?;
 
-    let material: Option<(String, String)> = sqlx::query_as(
-        "select m.name, u.code
+    let mut histories = price_history_for(&mut tx, auth.tenant_id, &[query.material_id]).await?;
+
+    tx.commit().await?;
+
+    let history = histories
+        .pop()
+        .ok_or(ApiError::NotFound("material_not_found"))?;
+
+    Ok(Json(history))
+}
+
+/// Price history for several ingredients at once, shared with the AI purchasing
+/// context. One entry per material that exists; an unknown id is simply absent,
+/// so the caller decides whether that is an error.
+pub(crate) async fn price_history_for(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    material_ids: &[Uuid],
+) -> Result<Vec<PriceHistory>, ApiError> {
+    if material_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let materials: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "select m.id, m.name, u.code
          from materials m
          join units u on u.id = m.base_unit_id
-         where m.tenant_id = $1 and m.id = $2",
+         where m.tenant_id = $1 and m.id = any($2)
+         order by m.name",
     )
-    .bind(auth.tenant_id)
-    .bind(query.material_id)
-    .fetch_optional(&mut *tx)
+    .bind(tenant_id)
+    .bind(material_ids)
+    .fetch_all(&mut **tx)
     .await?;
-
-    let (material_name, unit_code) = material.ok_or(ApiError::NotFound("material_not_found"))?;
 
     // A batch is the receipt, so its `unit_cost` is the price actually paid.
     // History therefore never needs a separate price table to drift from it.
     let rows: Vec<BatchPriceRow> = sqlx::query_as(
-        "select b.id, b.received_at, b.qty_received, b.unit_cost, b.supplier_id, s.name
+        "select b.material_id, b.id, b.received_at, b.qty_received, b.unit_cost,
+                b.supplier_id, s.name
          from material_batches b
          left join suppliers s on s.id = b.supplier_id
-         where b.tenant_id = $1 and b.material_id = $2
-         order by b.received_at desc, b.created_at desc",
+         where b.tenant_id = $1 and b.material_id = any($2)
+         order by b.material_id, b.received_at desc, b.created_at desc",
     )
-    .bind(auth.tenant_id)
-    .bind(query.material_id)
-    .fetch_all(&mut *tx)
+    .bind(tenant_id)
+    .bind(material_ids)
+    .fetch_all(&mut **tx)
     .await?;
 
-    tx.commit().await?;
+    let mut grouped: HashMap<Uuid, Vec<BatchPriceRow>> = HashMap::new();
+    for row in rows {
+        grouped.entry(row.0).or_default().push(row);
+    }
 
+    Ok(materials
+        .into_iter()
+        .map(|(material_id, material_name, unit_code)| {
+            let receipts = grouped.remove(&material_id).unwrap_or_default();
+            build_price_history(material_id, material_name, unit_code, receipts)
+        })
+        .collect())
+}
+
+/// Groups one ingredient's receipts by supplier, newest supplier first.
+fn build_price_history(
+    material_id: Uuid,
+    material_name: String,
+    unit_code: String,
+    rows: Vec<BatchPriceRow>,
+) -> PriceHistory {
     // Newest supplier first, which is the order the rows already arrive in.
     let mut order: Vec<Option<Uuid>> = Vec::new();
     let mut names: HashMap<Option<Uuid>, Option<String>> = HashMap::new();
     let mut seen: HashSet<Option<Uuid>> = HashSet::new();
     let mut grouped: HashMap<Option<Uuid>, Vec<PurchasePrice>> = HashMap::new();
 
-    for (id, received_at, qty, unit_cost, supplier_id, supplier_name) in rows {
+    for (_material_id, id, received_at, qty, unit_cost, supplier_id, supplier_name) in rows {
         if seen.insert(supplier_id) {
             order.push(supplier_id);
             names.insert(supplier_id, supplier_name);
@@ -319,12 +374,12 @@ pub async fn price_history(
         })
         .collect();
 
-    Ok(Json(PriceHistory {
-        material_id: query.material_id,
+    PriceHistory {
+        material_id,
         material_name,
         unit_code,
         suppliers,
-    }))
+    }
 }
 
 pub fn routes() -> Router<AppState> {

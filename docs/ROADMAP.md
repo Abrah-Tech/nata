@@ -436,6 +436,22 @@ the assistant covers production, materials, sales, and restock, on the customer'
 model subscription (D13). P5-01 and P5-02 are the first tasks, and P5-09 waits until
 the in-app cases prove the demand.
 
+**Status (2026-12-05):** P5-02 is built. `GET /ai/context/{topic}` serves one bundle
+per topic — `production`, `materials`, `sales`, `purchasing` — from the same
+tenant-scoped transaction as the screens, and the route reuses the read permission
+its data already needs (`AiTopic::required_permission`): a Cashier reads sales and is
+refused the other three, because the register already cannot read a material's cost.
+The bundle never recalculates. Production returns `production::suggestions_data` and
+the last 20 `done` runs; sales returns `reports::product_margins` over the tenant
+window and echoes the `range`; purchasing returns `purchasing::recommendation_data`
+and `purchasing::price_history_for`; materials returns the stock ledger (100 rows),
+the 20 newest batches per material, and `reports::waste_by_material`. Row caps are
+fixed and asserted, tenant isolation is proven against real Postgres with
+`#[sqlx::test]`, and an unknown topic is `404`. `apps/api/tests/ai_context.rs` covers
+the permission boundary, the tenant boundary, and that each bundle quotes the
+endpoint it is named after. The API contract is not generated into
+`packages/api-client` yet, because nothing consumes it until P5-03.
+
 ---
 
 ## Cross-cutting tracks

@@ -23,6 +23,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use nata_domain::plan::Plan;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::guard::{CanReadReports, Require};
@@ -282,28 +283,8 @@ pub async fn business(
     .fetch_one(&mut *tx)
     .await?;
 
-    let waste_rows: Vec<WasteTuple> = sqlx::query_as(
-        "select b.material_id, mat.name, u.code,
-                sum(-mov.qty)::numeric(18,3),
-                sum(-mov.qty * coalesce(mov.unit_cost, 0))::numeric(18,2)
-         from stock_movements mov
-         join material_batches b on b.id = mov.batch_id
-         join materials mat on mat.id = b.material_id
-         join units u on u.id = mat.base_unit_id
-         where mov.tenant_id = $1
-           and mov.type in ('waste', 'expired')
-           and mov.created_at >= $2
-           and mov.created_at < $3
-         group by b.material_id, mat.name, u.code
-         order by 5 desc, mat.name
-         limit $4",
-    )
-    .bind(auth.tenant_id)
-    .bind(start)
-    .bind(end)
-    .bind(WASTE_LIMIT)
-    .fetch_all(&mut *tx)
-    .await?;
+    let waste_by_material =
+        waste_by_material(&mut tx, auth.tenant_id, range.from, range.to, WASTE_LIMIT).await?;
 
     // The same window as the product margin below, and the same rule the
     // overview screen uses: revenue minus the cost recorded on each sale. A
@@ -325,40 +306,7 @@ pub async fn business(
     .fetch_one(&mut *tx)
     .await?;
 
-    let rows: Vec<ProductRow> = sqlx::query_as(
-        "with latest as (
-             select distinct on (product_id) product_id, unit_cost
-             from production_orders
-             where tenant_id = $1 and status = 'done' and unit_cost is not null
-             order by product_id, produced_on desc, created_at desc
-         ),
-         sold as (
-             select si.product_id,
-                    sum(si.qty)::numeric(18,3) as qty,
-                    sum(si.qty * si.price)::numeric(18,2) as revenue,
-                    sum(si.qty * si.unit_cost)::numeric(18,2) as cogs,
-                    count(*) filter (where si.unit_cost is null) as uncosted
-             from sale_items si
-             join sales s on s.id = si.sale_id
-             where si.tenant_id = $1
-               and s.sold_at >= $2
-               and s.sold_at < $3
-             group by si.product_id
-         )
-         select p.id, p.name, p.sell_price, latest.unit_cost,
-                coalesce(sold.qty, 0), coalesce(sold.revenue, 0),
-                sold.cogs, coalesce(sold.uncosted, 0)
-         from products p
-         left join latest on latest.product_id = p.id
-         left join sold on sold.product_id = p.id
-         where p.tenant_id = $1 and p.is_active
-         order by coalesce(sold.revenue, 0) desc, p.name",
-    )
-    .bind(auth.tenant_id)
-    .bind(start)
-    .bind(end)
-    .fetch_all(&mut *tx)
-    .await?;
+    let products = product_margins(&mut tx, auth.tenant_id, range.from, range.to).await?;
 
     // The deeper sections are an entitlement, so a tenant without them is not
     // charged for the queries either.
@@ -501,7 +449,90 @@ pub async fn business(
         )
         .collect();
 
-    let products = rows
+    let cost_incomplete = uncosted > 0;
+    let cost_of_goods = if cost_incomplete {
+        None
+    } else {
+        Some(money(cost_of_goods))
+    };
+    let gross_profit = cost_of_goods.map(|cost| money(revenue - cost));
+
+    Ok(Json(BusinessView {
+        window_days,
+        range,
+        can_export: plan.allows_export(),
+        can_advanced: plan.allows_advanced_reports(),
+        profit_loss: ProfitLoss {
+            revenue: money(revenue),
+            cost_of_goods,
+            gross_profit,
+            cost_incomplete,
+        },
+        trend,
+        stock: StockValue {
+            materials: money(material_value),
+            products: money(product_value),
+            total: money(material_value + product_value),
+        },
+        waste: WasteValue {
+            value: money(waste_value),
+            movements: waste_movements,
+            by_material: waste_by_material,
+        },
+        usage,
+        purchasing,
+        products,
+    }))
+}
+
+/// Per-product margin over a period, shared with the AI sales context so the
+/// assistant quotes the same numbers `/reports` shows instead of a second
+/// calculation over the same ledger.
+pub(crate) async fn product_margins(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<ProductMargin>, ApiError> {
+    let start = at_midnight(from)?;
+    let end = at_midnight(to + Duration::days(1))?;
+
+    let rows: Vec<ProductRow> = sqlx::query_as(
+        "with latest as (
+             select distinct on (product_id) product_id, unit_cost
+             from production_orders
+             where tenant_id = $1 and status = 'done' and unit_cost is not null
+             order by product_id, produced_on desc, created_at desc
+         ),
+         sold as (
+             select si.product_id,
+                    sum(si.qty)::numeric(18,3) as qty,
+                    sum(si.qty * si.price)::numeric(18,2) as revenue,
+                    sum(si.qty * si.unit_cost)::numeric(18,2) as cogs,
+                    count(*) filter (where si.unit_cost is null) as uncosted
+             from sale_items si
+             join sales s on s.id = si.sale_id
+             where si.tenant_id = $1
+               and s.sold_at >= $2
+               and s.sold_at < $3
+             group by si.product_id
+         )
+         select p.id, p.name, p.sell_price, latest.unit_cost,
+                coalesce(sold.qty, 0), coalesce(sold.revenue, 0),
+                sold.cogs, coalesce(sold.uncosted, 0)
+         from products p
+         left join latest on latest.product_id = p.id
+         left join sold on sold.product_id = p.id
+         where p.tenant_id = $1 and p.is_active
+         order by coalesce(sold.revenue, 0) desc, p.name",
+    )
+    .bind(tenant_id)
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
         .into_iter()
         .map(
             |(product_id, name, sell_price, unit_cost, sold_qty, revenue, cogs, uncosted)| {
@@ -532,53 +563,56 @@ pub async fn business(
                 }
             },
         )
-        .collect();
+        .collect())
+}
 
-    let cost_incomplete = uncosted > 0;
-    let cost_of_goods = if cost_incomplete {
-        None
-    } else {
-        Some(money(cost_of_goods))
-    };
-    let gross_profit = cost_of_goods.map(|cost| money(revenue - cost));
+/// Waste by material over a period, shared with the AI materials context so the
+/// assistant can say where the loss went without a second aggregation.
+pub(crate) async fn waste_by_material(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    limit: i64,
+) -> Result<Vec<WasteRow>, ApiError> {
+    let start = at_midnight(from)?;
+    let end = at_midnight(to + Duration::days(1))?;
 
-    Ok(Json(BusinessView {
-        window_days,
-        range,
-        can_export: plan.allows_export(),
-        can_advanced: plan.allows_advanced_reports(),
-        profit_loss: ProfitLoss {
-            revenue: money(revenue),
-            cost_of_goods,
-            gross_profit,
-            cost_incomplete,
-        },
-        trend,
-        stock: StockValue {
-            materials: money(material_value),
-            products: money(product_value),
-            total: money(material_value + product_value),
-        },
-        waste: WasteValue {
-            value: money(waste_value),
-            movements: waste_movements,
-            by_material: waste_rows
-                .into_iter()
-                .map(
-                    |(material_id, material_name, unit_code, qty, value)| WasteRow {
-                        material_id,
-                        material_name,
-                        unit_code,
-                        qty,
-                        value: money(value),
-                    },
-                )
-                .collect(),
-        },
-        usage,
-        purchasing,
-        products,
-    }))
+    let rows: Vec<WasteTuple> = sqlx::query_as(
+        "select b.material_id, mat.name, u.code,
+                sum(-mov.qty)::numeric(18,3),
+                sum(-mov.qty * coalesce(mov.unit_cost, 0))::numeric(18,2)
+         from stock_movements mov
+         join material_batches b on b.id = mov.batch_id
+         join materials mat on mat.id = b.material_id
+         join units u on u.id = mat.base_unit_id
+         where mov.tenant_id = $1
+           and mov.type in ('waste', 'expired')
+           and mov.created_at >= $2
+           and mov.created_at < $3
+         group by b.material_id, mat.name, u.code
+         order by 5 desc, mat.name
+         limit $4",
+    )
+    .bind(tenant_id)
+    .bind(start)
+    .bind(end)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(material_id, material_name, unit_code, qty, value)| WasteRow {
+                material_id,
+                material_name,
+                unit_code,
+                qty,
+                value: money(value),
+            },
+        )
+        .collect())
 }
 
 /// The period to report on. A missing range falls back to the tenant's usage
