@@ -1,11 +1,12 @@
 import { ApiError } from "@nata/api-client";
 
+import { apiErrorCopy } from "@/lib/api-error";
 import type { Dictionary } from "@/lib/i18n";
 
 /** Maps an API error code to copy the user can act on. */
 export function stockError(t: Dictionary, cause: unknown): string {
   if (!(cause instanceof ApiError)) {
-    return t.stock.errors.generic;
+    return apiErrorCopy(t, cause, t.stock.errors.generic);
   }
 
   switch (cause.code) {
@@ -36,6 +37,6 @@ export function stockError(t: Dictionary, cause: unknown): string {
     case "quantity_exceeds_received":
       return t.stock.errors.quantityExceedsReceived;
     default:
-      return t.stock.errors.generic;
+      return apiErrorCopy(t, cause, t.stock.errors.generic);
   }
 }

@@ -1,6 +1,10 @@
 import type { Dictionary } from "./en";
 
 export const id: Dictionary = {
+  errors: {
+    subscriptionExpired:
+      "Langgananmu sudah berakhir, jadi aplikasi hanya bisa dibaca. Perpanjang di halaman Tagihan; datamu tidak berubah.",
+  },
   common: {
     appName: "Nata",
     tagline: "Aplikasi produksi untuk usaha makanan",

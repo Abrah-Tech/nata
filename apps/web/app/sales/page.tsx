@@ -24,6 +24,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import { formatDateTime, formatMoney, formatQty, normalizeDecimal } from "@/lib/format";
 import { fill, useI18n, type Dictionary } from "@/lib/i18n";
 import {
@@ -421,7 +422,7 @@ export default function SalesPage() {
         } else if (cause.code === "permission_denied") {
           setError(t.sales.errors.forbidden);
         } else {
-          setError(t.sales.errors.generic);
+          setError(apiErrorCopy(t, cause, t.sales.errors.generic));
         }
       } else if (await saveOffline(body)) {
         // Keep the sale locally and let the queue upload it when the
@@ -496,7 +497,7 @@ export default function SalesPage() {
       } else if (cause instanceof ApiError && cause.code === "unsupported_format") {
         setImportError(t.sales.import.errors.unsupportedFormat);
       } else {
-        setImportError(t.sales.import.errors.generic);
+        setImportError(apiErrorCopy(t, cause, t.sales.import.errors.generic));
       }
     } finally {
       setImporting(false);

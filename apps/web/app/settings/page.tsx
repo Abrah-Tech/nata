@@ -23,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import {
   formatDate,
   formatDateTime,
@@ -334,7 +335,7 @@ export default function SettingsPage() {
       ) {
         setError(t.settings.errors.forbidden);
       } else {
-        setError(t.settings.errors.generic);
+        setError(apiErrorCopy(t, cause, t.settings.errors.generic));
       }
     } finally {
       setSaving(false);

@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { apiErrorCopy } from "@/lib/api-error";
 import { formatDateTime } from "@/lib/format";
 import type { Dictionary, Locale } from "@/lib/i18n";
 import { readToken } from "@/lib/session";
@@ -196,7 +197,7 @@ export function AlertsSection({ locale, readOnly, t }: AlertsSectionProps) {
         }
       }
 
-      failure ??= copy.errors.generic;
+      failure ??= apiErrorCopy(t, cause, copy.errors.generic);
     } finally {
       setSaving(false);
     }
